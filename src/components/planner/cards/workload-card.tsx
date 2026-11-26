@@ -72,6 +72,50 @@ export function WorkloadCard() {
             <NumberField id={fid("prefix")} label="Shared prefix, cached (tokens)" value={state.prefix} integer onCommit={(v) => v != null && set("prefix", v)} />
             <NumberField id={fid("batch")} label="Sequences per user" value={state.batch} integer min={1} max={64} onCommit={(v) => v != null && v >= 1 && set("batch", v)} />
           </div>
+          <div className="mt-4 border-t border-dashed border-line pt-3">
+            <span className="text-xs font-semibold text-fg">Agent workflow</span>
+            <p className="mt-0.5 text-xs text-muted">
+              Agents that call each other in a chain: every question runs several LLM calls one after another, with tool calls
+              (search, APIs, code) in between. 1 call = a plain chat or RAG answer.
+            </p>
+            <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <NumberField
+                id={fid("agentSteps")}
+                label="LLM calls per question"
+                value={state.agentSteps}
+                integer
+                min={1}
+                max={50}
+                onCommit={(v) => v != null && v >= 1 && set("agentSteps", v)}
+              />
+              <NumberField
+                id={fid("stepOut")}
+                label="Tokens each earlier agent writes"
+                value={state.stepOut}
+                integer
+                min={1}
+                disabled={state.agentSteps <= 1}
+                onCommit={(v) => v != null && v >= 1 && set("stepOut", v)}
+              />
+              <NumberField
+                id={fid("toolMs")}
+                label="Tool time between calls (ms)"
+                value={state.toolMs}
+                min={0}
+                disabled={state.agentSteps <= 1}
+                onCommit={(v) => v != null && v >= 0 && set("toolMs", v)}
+              />
+            </div>
+            {r.agentSteps > 1 ? (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                <Chip>
+                  {r.agentSteps - 1} × ({nf(r.InewStep, 0)} read + {nf(r.oStep, 0)} written) + answer
+                </Chip>
+                <Chip>{nf(r.promptTask, 0)} prompt tokens per question</Chip>
+                <Chip hot>{nf(r.Otask, 0)} tokens written per question</Chip>
+              </div>
+            ) : null}
+          </div>
         </>
       ) : (
         <>

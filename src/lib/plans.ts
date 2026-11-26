@@ -6,7 +6,8 @@ import { plan, user, type Plan } from "@/db/schema";
 
 /** Data access for saved plans. Every read is scoped to its owner or to a public share link. */
 
-export type PlanListItem = Pick<Plan, "id" | "name" | "description" | "mode" | "summary" | "starred" | "isPublic" | "shareId" | "createdAt" | "updatedAt">;
+/** `state` is included so the headline numbers can be recomputed with the current engine (the stored `summary` is from save time). */
+export type PlanListItem = Pick<Plan, "id" | "name" | "description" | "mode" | "state" | "summary" | "starred" | "isPublic" | "shareId" | "createdAt" | "updatedAt">;
 
 export async function listPlans(userId: string): Promise<PlanListItem[]> {
   const db = await getDb();
@@ -16,6 +17,7 @@ export async function listPlans(userId: string): Promise<PlanListItem[]> {
       name: plan.name,
       description: plan.description,
       mode: plan.mode,
+      state: plan.state,
       summary: plan.summary,
       starred: plan.starred,
       isPublic: plan.isPublic,

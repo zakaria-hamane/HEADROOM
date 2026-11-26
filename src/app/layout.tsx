@@ -34,7 +34,8 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
-      <body>
+      {/* Extensions such as Grammarly add attributes to <body> before React hydrates; ignore those (this level only). */}
+      <body suppressHydrationWarning>
         <Providers>{children}</Providers>
       </body>
     </html>

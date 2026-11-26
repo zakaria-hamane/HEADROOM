@@ -7,6 +7,8 @@ import { Skeleton } from "@/components/ui/misc";
 import { PlansBrowser } from "@/components/dashboard/plans-browser";
 import { TemplateGallery } from "@/components/dashboard/template-gallery";
 import { listPlans } from "@/lib/plans";
+import { planSummary } from "@/lib/planner/compute";
+import { sanitizeState } from "@/lib/planner/state";
 import { requireSession } from "@/lib/session";
 
 export const metadata: Metadata = { title: "My plans", robots: { index: false } };
@@ -59,7 +61,8 @@ async function Plans() {
         name: p.name,
         description: p.description,
         mode: p.mode,
-        summary: p.summary ?? null,
+        // recomputed so the cards follow engine updates; the stored summary is only a fallback
+        summary: currentSummary(p.state) ?? p.summary ?? null,
         starred: p.starred,
         isPublic: p.isPublic,
         shareId: p.shareId,
@@ -68,6 +71,14 @@ async function Plans() {
       }))}
     />
   );
+}
+
+function currentSummary(state: unknown) {
+  try {
+    return planSummary(sanitizeState(state));
+  } catch {
+    return null;
+  }
 }
 
 function PlansSkeleton() {

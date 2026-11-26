@@ -14,7 +14,7 @@ export const TEMPLATES: PlanTemplate[] = [
   {
     id: "team-assistant",
     title: "Team assistant with RAG",
-    description: "Gemma 4 31B on L40S for 200 people, embeddings, reranker and document parsing.",
+    description: "Gemma 4 31B on L40S for 25 people asking at once, with embeddings, reranker and document parsing.",
     mode: "inf",
     apply: {},
   },
@@ -55,6 +55,16 @@ export const TEMPLATES: PlanTemplate[] = [
     description: "Qwen3 8B with Whisper Turbo speech-to-text and Kokoro text-to-speech on L4.",
     mode: "inf",
     apply: { modelId: "qwen3-8b", gpuId: "l4", wq: "fp8", kvq: "fp8", users: 25, seq: 8192, stack: stackOf("voice") },
+  },
+  {
+    id: "multi-agent-rag",
+    title: "Multi-agent RAG",
+    description: "10 users; each question runs 5 agents in a chain with tool calls, on gpt-oss-120b with retrieval and reranking.",
+    mode: "inf",
+    apply: {
+      modelId: "gpt-oss-120b", gpuId: "h100-sxm", wq: "mxfp4", kvq: "fp8", users: 10, seq: 16384, out: 512, prefix: 4096,
+      agentSteps: 5, stepOut: 300, toolMs: 800, stack: stackOf("pilot"),
+    },
   },
   {
     id: "qlora-8b",

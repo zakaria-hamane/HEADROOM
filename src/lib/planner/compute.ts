@@ -20,7 +20,8 @@ import type { PlanSummary } from "@/db/schema";
 import { GPU_COUNTS, USERS_STEPS, type PlannerState } from "./defaults";
 import { currentGpu, currentModel } from "./state";
 
-export type InfRun = InferenceResult & { fitN: number | null; st: StackResult };
+/** llmLoad: questions per second asked of the LLM (users × questions per user per minute) ÷ answers per second it can finish. */
+export type InfRun = InferenceResult & { fitN: number | null; st: StackResult; llmLoad: number };
 export type FtRun = FinetuneResult & { fitN: number | null };
 export type PlannerResults = { mode: "inf"; inf: InfRun; ft: null } | { mode: "ft"; inf: null; ft: FtRun };
 
@@ -64,7 +65,8 @@ export function runInference(state: PlannerState): InfRun {
     fitN = s.hw === "single" ? minGpus(s, g, m).n : null;
   }
   const st = stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, R.T.G));
-  return Object.assign(R, { fitN, st });
+  const llmLoad = R.reqPerSec > 0 ? st.qps / R.reqPerSec : Infinity;
+  return Object.assign(R, { fitN, st, llmLoad });
 }
 
 function fitFinetune(s: EngineSettings, g: Gpu, m: Model): { best: FinetuneResult | null; result: FinetuneResult } {

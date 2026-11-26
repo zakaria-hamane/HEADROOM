@@ -13,7 +13,7 @@
   <a href="https://www.better-auth.com"><img alt="Better Auth" src="https://img.shields.io/badge/Better_Auth-1.7-111111?style=for-the-badge"></a>
   <a href="https://orm.drizzle.team"><img alt="Drizzle ORM" src="https://img.shields.io/badge/Drizzle-ORM-C5F74F?style=for-the-badge&logo=drizzle&logoColor=black"></a>
   <a href="https://neon.tech"><img alt="Postgres on Neon" src="https://img.shields.io/badge/Postgres-Neon-4169E1?style=for-the-badge&logo=postgresql&logoColor=white"></a>
-  <a href="https://vitest.dev"><img alt="Parity tested with Vitest" src="https://img.shields.io/badge/engine-parity_tested-6E9F18?style=for-the-badge&logo=vitest&logoColor=white"></a>
+  <a href="docs/accuracy-review.md"><img alt="Engine checked against published benchmarks" src="https://img.shields.io/badge/engine-benchmark_checked-6E9F18?style=for-the-badge&logo=vitest&logoColor=white"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-7B61FF?style=for-the-badge"></a>
   <a href="https://github.com/zakaria-hamane/HEADROOM/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/zakaria-hamane/HEADROOM/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI"></a>
 </p>
@@ -71,7 +71,7 @@ If Headroom saves you from buying the wrong GPUs, **a ⭐ on this repo helps oth
 
 ## The whole stack, on one GPU budget
 
-<img src="docs/stack-diagram.svg" alt="One question through an agentic RAG stack on 4× H100: Whisper speech-to-text, BGE-M3 embedder, vector search, BGE reranker, Llama 3.3 70B and SILMA text-to-speech, with Granite-Docling parsing and indexing behind them. Question to first word 1.56 s; everything fits in 170.5 of 272.0 GB usable." width="100%">
+<img src="docs/stack-diagram.svg" alt="One question through an agentic RAG stack on 4× H100: Whisper speech-to-text, BGE-M3 embedder, vector search, BGE reranker, Llama 3.3 70B and SILMA text-to-speech, with Granite-Docling parsing and indexing behind them. Question to first word 0.99 s; everything fits in 168.6 of 272.0 GB usable." width="100%">
 
 Each model in the stack runs on the GPU with the LLM, on CPU + RAM, or as a hosted API, and Headroom sizes it there:
 
@@ -85,11 +85,12 @@ Each model in the stack runs on the GPU with the LLM, on CPU + RAM, or as a host
 | **Parsers & OCR** | 30, e.g. Docling, Granite-Docling, Marker | Pages per hour and time for your document count, or API cost per 1,000 pages |
 | **Guardrails** | 19, e.g. Llama Guard 3 and 4, Prompt Guard 2 | Memory, time per check, checks per question |
 | **Vision, PII, routers** | 23, e.g. Qwen2.5-VL, GLiNER, Presidio, Arch-Router | Memory, time per call |
+| **Agent workflows** | Agents that call each other in a chain, with tool calls in between | When the final answer starts, time per question, questions per minute, how many users are writing at once |
 
 Then it adds everything up: total GPU memory (and RAM for models you move to the CPU), the stack's share of GPU compute at your question rate, and **question → first word = embedding + vector search + reranking + guardrail + the LLM's first token**.
 
 <p align="center">
-  <img src="docs/stack.jpg" alt="A voice agent stack in Headroom: Whisper large-v3-turbo, Kokoro-82M and BGE-M3 next to Qwen3 8B on 2× L4, 85% of usable VRAM" width="100%">
+  <img src="docs/stack.jpg" alt="A voice agent stack in Headroom: Whisper large-v3-turbo, Kokoro-82M and BGE-M3 next to Qwen3 8B on 2× L4, 82% of usable VRAM" width="100%">
   <br>
   <sub><b>A voice agent, sized as a whole.</b> Whisper, Kokoro and BGE-M3 share two L4s with Qwen3 8B. Each model shows its memory and throughput, and the result adds them to the LLM's budget.</sub>
 </p>
@@ -100,7 +101,7 @@ Then it adds everything up: total GPU memory (and RAM for models you move to the
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/planner.jpg">
     <source media="(prefers-color-scheme: light)" srcset="docs/planner-light.jpg">
-    <img src="docs/planner.jpg" alt="The Headroom planner: Llama 3.3 70B on 4× H100 at 88% of usable VRAM, 24.6 tokens/s per user" width="100%">
+    <img src="docs/planner.jpg" alt="The Headroom planner: Llama 3.3 70B on 4× H100 at 87% of usable VRAM, 8.7 tokens/s per user while the GPUs also read the next prompts" width="100%">
   </picture>
   <br>
   <sub><b>The planner.</b> Every input updates the result instantly: memory meter, speed against reading speed, and a breakdown of where the GPU memory goes. It follows your light or dark theme, and so does this image.</sub>
@@ -185,13 +186,13 @@ The *Voice agent* template: **Qwen3 8B** in FP8 for the answers, **Whisper large
 
 | Question | Headroom's answer |
 | --- | --- |
-| Does it fit? | **Yes, at 85%** of usable VRAM: 34.6 of 40.8 GB, on the 2 GPUs it picked |
-| Where does the memory go? | LLM weights 9.95 GB, KV cache 14.1 GB, runtime 4.30 GB, activations 0.34 GB, and **5.98 GB for the speech and retrieval models**: Whisper 3.01 GB, Kokoro 1.21 GB, BGE-M3 1.77 GB |
+| Does it fit? | **Yes, at 82%** of usable VRAM: 33.5 of 40.8 GB, on the 2 GPUs it picked |
+| Where does the memory go? | LLM weights 8.79 GB, KV cache 14.1 GB, runtime 4.30 GB, activations 0.34 GB, and **5.98 GB for the speech and retrieval models**: Whisper 3.01 GB, Kokoro 1.21 GB, BGE-M3 1.77 GB |
 | Can speech keep up? | Whisper runs at **× 78 real time**: 4 live streams use about 5% of a GPU, and an hour of audio takes about 46 s. Kokoro runs at about × 60 real time: 4 live voices use about 7%. |
-| Question → first word | embedding 8.88 ms + vector search 15.0 ms + LLM 1.46 s = **1.49 s** |
-| Is it fast enough? | **12.2 tokens/s per user**, about twice as fast as people read |
-| How busy is the stack? | At 1 question per user per minute, the speech and retrieval models use about **5.9% of the GPUs' compute** |
-| What does it cost? | **$1.46 per hour**, **$2.21 per 1M output tokens** at typical cloud rates |
+| Question → first word | embedding 8.88 ms + vector search 15.0 ms + LLM 1.00 s (FP8 tensor cores) = **1.03 s** |
+| Is it fast enough? | **11.8 tokens/s per user**, about twice as fast as people read, while the GPUs also read the other users' next prompts |
+| How busy is it? | At 1 question per user per minute, the LLM is about **74% busy** (it can finish about 34 answers a minute) and the speech and retrieval models use about **5.9% of the GPUs' compute** |
+| What does it cost? | **$1.46 per hour**, **$2.34 per 1M output tokens** at typical cloud rates, prompt reading included |
 
 The speech and retrieval models take 6 GB, about 15% of the usable memory. Leave them out of the plan and this setup looks roomier than it is.
 
@@ -201,13 +202,13 @@ One of the saved plans in the screenshots: a support assistant on **Llama 3.3 70
 
 | Question | Headroom's answer |
 | --- | --- |
-| Does it fit? | **Yes, at 88%** of usable VRAM: 239.3 of 272.0 GB. Room for about 77 conversations. |
-| Where does the memory go? | 69.6 GB of weights, **160.0 GB of KV cache** (2.50 GB per user), 8.6 GB runtime, 1.1 GB activations |
-| Is it fast enough? | **24.6 tokens/s per user**, about 4× faster than people read. 40.6 ms per token, 5.36 ms of it NVLink traffic. |
-| How long until the first word? | **1.51 s** for one prompt, **4.47 s** when 3 arrive at once |
-| How far does it scale? | Fits and stays faster than reading up to **77 users** (1.2× this load) |
-| What does it cost? | **$4.77 per 1M output tokens** at typical cloud rates |
-| Is there something cheaper? | *Compare all GPUs* ranks a single **AMD MI350X 288GB** first at **$1.77 per 1M tokens** for the same workload |
+| Does it fit? | **Yes, at 87%** of usable VRAM: 237.4 of 272.0 GB. Room for about 77 conversations. |
+| Where does the memory go? | 67.7 GB of weights, **160.0 GB of KV cache** (2.50 GB per user), 8.6 GB runtime, 1.1 GB activations |
+| Is it fast enough? | **8.7 tokens/s per user**, still faster than people read. Each step takes 115 ms because the GPUs also read the other users' next prompts, about 1,920 prompt tokens per step and **96% of the compute**. Without them it would be 36 ms. |
+| How long until the first word? | **0.94 s** for one prompt, **2.75 s** when 3 arrive at once |
+| How many questions can it answer? | About **64 a minute** with 64 people in flight: one question per person per minute is right at the limit |
+| What does it cost? | **$13.75 per 1M output tokens** at typical cloud rates. Reading the 16K-token prompts is most of the bill. |
+| Is there something cheaper? | *Compare all GPUs* ranks a single **AMD MI350X 288GB** first at **$5.12 per 1M tokens** for the same workload |
 
 The KV cache is the part people underestimate. Per user it is
 
@@ -215,7 +216,7 @@ The KV cache is the part people underestimate. Per user it is
 \underbrace{2}_{K,\,V} \times \underbrace{80}_{\text{layers}} \times \underbrace{8}_{\text{KV heads}} \times \underbrace{128}_{\text{head dim}} \times \underbrace{16{,}384}_{\text{tokens}} \times \underbrace{1\ \text{byte}}_{\text{FP8}} = 2.50\ \text{GiB}
 ```
 
-so 64 users need 160 GB of KV cache, more than twice the weights. Generation is bound by memory bandwidth: every new token reads all the weights plus every user's KV cache, which is why speed per user falls as users grow.
+so 64 users need 160 GB of KV cache, more than twice the weights. Generation is bound by memory bandwidth: every new token reads all the weights plus every user's KV cache, which is why speed per user falls as users grow. And with RAG-sized prompts, reading the other users' next prompts takes most of the compute, which is why the cost per token is several times what a decode-only estimate says.
 
 ## Quick start
 
@@ -298,9 +299,13 @@ flowchart LR
 | Validation | Zod |
 | Tests | Vitest |
 
-### A parity-tested engine
+### An engine checked against measurements
 
-The engine in `src/lib/engine` is a line-by-line TypeScript port of the original single-file *LLM GPU Planner*. `tests/engine.parity.test.ts` runs randomized settings for every model through both engines and requires **identical results** for inference, the GPU-count search, the all-GPU comparison, fine-tuning and every companion model. `tests/planner.test.ts` checks the planner wrapper, state validation, setup-code compatibility and that every template fits.
+The engine in `src/lib/engine` started as a line-by-line TypeScript port of the original single-file *LLM GPU Planner*, then was corrected against published measurements ([accuracy review](docs/accuracy-review.md)):
+
+- `tests/engine.calibration.test.ts` checks it against NVIDIA NIM, InferenceMAX, vLLM logs and real checkpoint sizes: weights within 2%, first word within 20% and time per token within 30%.
+- `tests/engine.parity.test.ts` runs randomized settings for every model through the original engine too and requires **identical** memory, GPU counts, fine-tuning and companion-model results, apart from two documented corrections.
+- `tests/planner.test.ts` checks the planner wrapper, state validation, setup-code compatibility and that every template fits.
 
 > [!IMPORTANT]
 > These are planning estimates, not measurements. Memory is in GB = GiB (2³⁰ bytes), as nvidia-smi reports it; bandwidth is decimal GB/s and compute is dense TFLOPS. Check with a load test on the target hardware before you buy.
@@ -331,7 +336,7 @@ The engine in `src/lib/engine` is a line-by-line TypeScript port of the original
 | `npm run build` / `npm start` | Production build and server. |
 | `npm run vercel-build` | Migrations, then build (used by Vercel). |
 | `npm run check` | Type-check, lint and tests. |
-| `npm test` | Engine parity and planner tests. |
+| `npm test` | Engine calibration, parity and planner tests. |
 | `npm run db:generate` | New SQL migration after changing `src/db/schema.ts`. |
 | `npm run db:migrate` | Apply migrations to `DATABASE_URL`, or to the embedded database. |
 | `npm run db:studio` | Browse the database with Drizzle Studio. |
@@ -365,7 +370,7 @@ src/
   proxy.ts                redirects signed-out visitors away from private pages
 drizzle/                  SQL migrations
 scripts/migrate.mjs       migration runner used locally and on Vercel
-tests/                    Vitest suites; fixtures/original-engine.cjs is the original engine, kept for parity tests
+tests/                    Vitest suites: calibration against published benchmarks; fixtures/original-engine.cjs is the original engine, kept for parity tests
 docs/                     README banner, logo, demo GIF, social preview and screenshots
 .github/                  CI workflow, issue and pull request templates
 ```

@@ -1,17 +1,20 @@
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { COMPANION_INDEX } from "@/lib/catalog";
-import { defaultState, PRESETS, presetStack, type PlannerState } from "@/lib/planner/defaults";
+import { defaultState, PRESETS, presetStack, READ_TPS, type PlannerState } from "@/lib/planner/defaults";
 import { compareInference, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
 import { currentGpu, currentModel, decodeSetup, encodeSetup, sanitizeState, setPath } from "@/lib/planner/state";
 
 const require = createRequire(import.meta.url);
 const original = require("./fixtures/original-engine.cjs");
+// Intended engine changes since the port (see tests/engine.parity.test.ts): corrected embedding total and AWQ bits.
+original.WQ.awq.b = 4.156;
+const forOriginal = (m: ReturnType<typeof currentModel>) => (m.tied || m.embedParams == null ? m : { ...m, embedParams: m.embedParams / 2 });
 
 /** The original UI's runInf(), driven by the original engine. */
 function originalRunInf(state: PlannerState) {
   const g = currentGpu(state),
-    m = currentModel(state);
+    m = forOriginal(currentModel(state));
   const E = original.ENGINES[state.engine === "auto" ? original.autoEngine(state.wq, g) : state.engine] || original.ENGINES.vllm;
   const ctx = (G?: number) => ({
     users: state.users, qpm: state.qpm, searchMs: state.searchMs, eta: state.eta != null ? state.eta : E.eta,
@@ -38,12 +41,12 @@ function originalRunInf(state: PlannerState) {
 }
 
 describe("planner state", () => {
-  it("defaults match the original tool", () => {
+  it("defaults: the team-assistant plan", () => {
     const s = defaultState();
     expect(s.modelId).toBe("gemma-4-31b");
     expect(s.gpuId).toBe("l40s");
     expect(s.stack.map((x) => x.id)).toEqual(["bge-m3", "bge-reranker-v2-m3", "granite-docling-258m"]);
-    expect(s.users).toBe(200);
+    expect(s.users).toBe(25);
     expect(s.seq).toBe(8192);
   });
 
@@ -59,7 +62,7 @@ describe("planner state", () => {
       stack: [{ id: "bge-m3", prec: "int8", place: "cpu", qTok: 32, junk: "x" }, { id: "unknown" }, 5],
       custom: { name: "Mine", params: 7, layers: Infinity, nested: { deep: { deeper: 1 } } },
     });
-    expect(s.users).toBe(200);
+    expect(s.users).toBe(25);
     expect(s.seq).toBe(16384);
     expect(s.wq).toBe("int8");
     expect(s.modelId).toBe("gemma-4-31b");
@@ -69,6 +72,15 @@ describe("planner state", () => {
     expect(s.custom).toMatchObject({ name: "Mine", params: 7, layers: null });
     expect((s.custom as unknown as { nested: unknown }).nested).toEqual({}); // objects nested deeper than one level are dropped
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it("gives plans saved before the Auto precision the new default, but keeps a deliberate 16-bit choice", () => {
+    const legacy = sanitizeState({ modelId: "llama-3.3-70b", gpuId: "h100-sxm", wq: "fp8", prec: "fp16" });
+    expect(legacy.prec).toBe("auto");
+    expect(legacy.version).toBe(2);
+    expect(sanitizeState({ version: 2, prec: "fp16" }).prec).toBe("fp16");
+    expect(sanitizeState({ prec: "eight" }).prec).toBe("eight");
+    expect(sanitizeState(defaultState())).toEqual(defaultState());
   });
 
   it("round-trips setup codes and reads codes from the original tool", () => {
@@ -91,19 +103,29 @@ describe("planner runs", () => {
     { modelId: "llama-3.1-405b", gpuId: "l40s", offload: { on: true, by: "pct", layers: 0, pct: 40, kv: true, target: "ram", exec: "cpu" } },
   ];
 
-  it("runInference() matches the original runInf()", () => {
+  it("runInference() sizes memory, GPUs and the stack like the original runInf()", () => {
     for (const v of variants) {
       const state = { ...defaultState(), ...v };
       const mine = runInference(state);
       const ref = originalRunInf(state);
       expect(mine.fitN).toBe(ref.fitN);
       expect(mine.T).toEqual(ref.T);
-      for (const k of ["used", "usableRep", "speed", "thr", "ttft1", "ttftK", "costHr", "perMTok", "maxSeqs", "cores", "ram"] as const)
-        expect(mine[k], k).toBe(ref[k]);
+      // speeds, first word and cost changed on purpose: see tests/engine.calibration.test.ts
+      for (const k of ["used", "usableRep", "costHr", "maxSeqs", "cores", "ram"] as const) expect(mine[k], k).toBe(ref[k]);
+      expect(Number.isFinite(mine.llmLoad), "llmLoad").toBe(true);
       expect(mine.warn).toEqual(ref.warn);
       expect(mine.st.gpuMem).toBe(ref.st.gpuMem);
       expect(mine.st.load).toBe(ref.st.load);
     }
+  });
+
+  it("the default plan (also the landing-page preview) fits, keeps up and answers faster than people read", () => {
+    const r = runInference(defaultState());
+    expect(r.fits).toBe(true);
+    expect(r.ratio).toBeLessThan(0.9);
+    expect(r.speed).toBeGreaterThan(READ_TPS);
+    expect(r.llmLoad).toBeLessThan(1);
+    expect(r.ttftK + r.st.retrieval).toBeLessThan(3);
   });
 
   it("auto GPU count picks the smallest count that fits", () => {

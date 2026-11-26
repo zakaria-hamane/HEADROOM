@@ -196,8 +196,19 @@ function Warnings({ bad, items }: { bad?: string | null; items: string[] }) {
 }
 
 function boundText(r: InfRun): React.ReactNode {
-  const traffic = r.tComm + r.tP2p > 0.0005 && r.bound !== "comm" ? `, of which ${ms(r.tComm + r.tP2p)} is GPU-to-GPU traffic over ${r.link.kind}` : "";
+  const parts: string[] = [];
+  const promptTime = r.tStep - r.tStepDecode;
+  if (promptTime > 0.0005) parts.push(`${ms(promptTime)} for reading new prompts`);
+  if (r.tComm + r.tP2p > 0.0005 && r.bound !== "comm") parts.push(`${ms(r.tComm + r.tP2p)} for GPU-to-GPU traffic over ${r.link.kind}`);
+  const traffic = parts.length ? `, including ${parts.join(" and ")}` : "";
   const why: Record<string, React.ReactNode> = {
+    prompts: (
+      <>
+        Limit: <b className="text-fg">GPU compute spent reading prompts</b>: to keep {nf(r.seqs, 0)} answers coming, the GPUs also read ≈{" "}
+        {nf(r.promptTok * r.T.dp, 0)} new prompt tokens per step ({pc(r.promptShare)} of the work). Shorter prompts, prefix caching or more GPUs help;
+        more users mostly add waiting.
+      </>
+    ),
     bandwidth: (
       <>
         Limit: <b className="text-fg">GPU memory bandwidth</b>: every step reads {gb(r.bytesW)} of weights{r.model.moe ? ` (${pc(r.touched)} of experts touched)` : ""} and {gb(r.bytesKV)} of KV cache.
@@ -205,7 +216,8 @@ function boundText(r: InfRun): React.ReactNode {
     ),
     compute: (
       <>
-        Limit: <b className="text-fg">GPU compute</b>.
+        Limit: <b className="text-fg">GPU compute</b>
+        {r.promptShare >= 0.05 ? ` (${pc(r.promptShare)} of it reading new prompts)` : ""}.
       </>
     ),
     ram: (
@@ -276,6 +288,7 @@ const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--
 // ---------- inference
 
 function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
+  const agents = r.agentSteps > 1;
   const g = r.gpu,
     T = r.T,
     ST = r.st;
@@ -293,6 +306,10 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
     { name: "Other GPU memory", value: +state.other || 0, color: SERIES[5] },
   ];
   const warn = [...r.warn];
+  if (ST.rows.length && r.llmLoad > 1 && isFinite(r.llmLoad))
+    warn.push(
+      `At ${nf(+state.qpm || 0, 1)} question per user per minute, ${nf(r.users, 0)} users ask ${nf(ST.qps, 2)} questions/s, but the LLM finishes only ≈ ${nf(r.reqPerSec, 2)}/s: questions will queue. Add GPUs, shorten prompts or cache the shared part.`,
+    );
   ST.rows.forEach((x) => {
     if (x.warn) warn.push(`${x.c.name}: ${x.warn}`);
     if ((x.c.task === "embedding" || x.c.task === "reranker") && x.c.multilingual === false)
@@ -318,17 +335,36 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
       <div className={cn("mt-4 grid grid-cols-2 gap-2.5", !r.fits && "opacity-55")}>
         <StatTile label="Speed per user" value={r.speed} format={(v) => `${spd(v)} tok/s`} sub={`${nf(1000 / r.speed, 0)} ms per token`} />
         <StatTile
-          label="First word"
+          label={agents ? "Answer starts" : "First word"}
           value={r.ttftK}
           format={tm}
-          sub={r.k > 1 ? `${r.k} prompts at once · ${tm(r.ttft1)} for one` : `prompt of ${nf(r.P - r.pre, 0)} new tokens`}
+          sub={
+            agents
+              ? `after ${r.agentSteps - 1} agent call${r.agentSteps > 2 ? "s" : ""} · question done in ${tm(r.cycle)}`
+              : r.k > 1
+                ? `${r.k} prompts at once · ${tm(r.ttft1)} for one`
+                : `prompt of ${nf(r.P - r.pre, 0)} new tokens`
+          }
         />
-        <StatTile label="Total output" value={r.thr} format={(v) => `${nf(v, 0)} tok/s`} sub={`${nf(r.seqs, 0)} answers at once`} />
+        <StatTile
+          label="Total output"
+          value={r.thr}
+          format={(v) => `${nf(v, 0)} tok/s`}
+          sub={`${nf(r.seqs, 0)} ${agents ? "questions" : "answers"} at once · ${nf(r.reqPerSec * 60, r.reqPerSec * 60 < 10 ? 1 : 0)} ${agents ? "done per minute" : "per minute"}`}
+        />
         <StatTile label="Compute used" value={r.computeTF} format={(v) => `${nf(v, 0)} TFLOPS`} sub={`${pc(r.share, r.share < 0.1 ? 1 : 0)} of ${nf(r.totalTF, 0)} TFLOPS`} />
       </div>
       <div className={cn(!r.fits && "opacity-55")}>
         <ReadingBar speed={r.speed} />
         <p className="mt-3 text-[12.5px] text-muted">{boundText(r)}</p>
+        {agents ? (
+          <p className="mt-2 text-[12.5px] text-muted">
+            <b className="text-fg">Agent workflow:</b> each question runs {r.agentSteps} LLM calls one after another. {r.agentSteps - 1} agent
+            {r.agentSteps > 2 ? "s" : ""} read ≈ {nf(r.InewStep, 0)} new prompt tokens, write ≈ {nf(r.oStep, 0)} tokens and wait {nf(r.toolSec * 1000, 0)} ms for
+            tools; then the last one writes the {nf(r.O, 0)}-token answer. A question takes <b className="text-fg">{tm(r.cycle)}</b>, and at any
+            moment about {nf(r.Bd * r.T.dp, 0)} of the {nf(r.seqs, 0)} users are writing; the others are reading prompts or waiting for tools.
+          </p>
+        ) : null}
       </div>
       <Breakdown title={`Where the GPU memory goes${T.dp > 1 ? " (one replica)" : ""}`} parts={parts} usable={r.usableRep} total={r.totalRep} />
 
@@ -348,13 +384,14 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
           <p className="mt-2.5 font-mono text-xs leading-relaxed text-muted">
             {ragParts.length ? (
               <>
-                Question → first word: {ragParts.join(" + ")} + LLM {tm(r.ttft1)} = <b className="text-fg">{tm(r.ttft1 + ST.retrieval)}</b> for one prompt,{" "}
+                Question → first word: {ragParts.join(" + ")} + {agents ? `${r.agentSteps} LLM calls` : "LLM"} {tm(r.ttft1)} = <b className="text-fg">{tm(r.ttft1 + ST.retrieval)}</b> for one prompt,{" "}
                 <b className="text-fg">{tm(r.ttftK + ST.retrieval)}</b> with {r.k} at once
                 <br />
               </>
             ) : null}
-            At {nf(r.users, 0)} users × {nf(+state.qpm || 0, 1)} question/min ({nf(ST.qps, 1)}/s), these models use ≈{" "}
-            <b className="text-fg">{pc(ST.load, ST.load < 0.1 ? 1 : 0)}</b> of the GPUs’ compute
+            At {nf(r.users, 0)} users × {nf(+state.qpm || 0, 1)} question/min ({nf(ST.qps, 1)}/s), the LLM is ≈{" "}
+            <b className={cn("text-fg", r.llmLoad > 1 && "text-red")}>{pc(r.llmLoad)}</b> busy (it finishes ≈ {nf(r.reqPerSec, r.reqPerSec < 10 ? 2 : 0)}{" "}
+            {agents ? "questions" : "answers"}/s) and these models use ≈ <b className="text-fg">{pc(ST.load, ST.load < 0.1 ? 1 : 0)}</b> of the GPUs’ compute
             {ST.cost ? (
               <>
                 {" "}

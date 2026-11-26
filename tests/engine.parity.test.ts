@@ -1,6 +1,14 @@
 /**
- * The TypeScript engine must return exactly what the original planner's engine returns.
+ * Regression guard against the original planner's engine (tests/fixtures/original-engine.cjs, kept unchanged).
  * Randomised settings (seeded) are run through both engines for every model in the catalog.
+ *
+ * Intended differences since the port (see docs/accuracy-review.md), applied to the original before comparing:
+ *  1. The catalog's `embedParams` already holds input table + LM head for untied models; the original doubled it again.
+ *     The original is given half the value for untied models, which is the same correct total.
+ *  2. INT4 AWQ / GPTQ is 4.156 bits per weight (group 128 with scale and zero), not 4.25.
+ * Memory, GPU counts, fine-tuning and the RAG stack must then match exactly. Speeds, first-word times and costs changed
+ * on purpose (prompt reading, compute precision, all-reduce latency) and are checked against published measurements in
+ * tests/engine.calibration.test.ts instead.
  */
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
@@ -10,6 +18,22 @@ import { COMPANIONS, COMPANION_INDEX, GPUS, MODELS } from "@/lib/catalog";
 
 const require = createRequire(import.meta.url);
 const original = require("./fixtures/original-engine.cjs");
+original.WQ.awq.b = engine.WQ.awq.b; // intended difference 2
+
+/** Intended difference 1: what the original needs to compute the corrected embedding total. */
+function forOriginal(m: Model): Model {
+  return m.tied || m.embedParams == null ? m : { ...m, embedParams: m.embedParams / 2 };
+}
+
+/** Results that describe memory, fit and server size (not speed). */
+const MEMORY_KEYS = [
+  "engine", "T", "users", "seqs", "Br", "S", "O", "P", "pre", "W", "W_gpu", "W_off", "fW", "Ep", "expFrac", "kv", "kvUserGpu", "kvUserRam",
+  "kvOff", "KV_gpu", "KV_off", "offBytes", "fw", "graphs", "comm", "act", "other", "shared", "llm", "used", "totalRep", "total",
+  "usablePerGpu", "usableRep", "ratio", "fits", "maxSeqs", "coresRaw", "cores", "ramNeed", "ram", "warn",
+] as const;
+function memoryOf(r: Record<string, unknown>) {
+  return Object.fromEntries(MEMORY_KEYS.map((k) => [k, r[k]]));
+}
 
 function rng(seed: number) {
   return () => {
@@ -62,7 +86,7 @@ function settingsFactory(seed: number) {
     kvMode: pick(["conservative", "exact"]),
     swa: bool(),
     keep16: bool(),
-    prec: pick(["fp16", "eight", "four"]),
+    prec: pick(["auto", "fp16", "eight", "four"]),
     other: pick([0, 0, 2.5, 12]),
     ramEff: range(0.5, 0.9),
     cpuTflops: range(2, 20),
@@ -140,30 +164,31 @@ const SAMPLE_GPUS: Gpu[] = ["l40s", "h100-sxm", "b200", "mi300x", "rtx-4090", "m
 describe("engine parity with the original planner", () => {
   it("covers the sample GPUs", () => expect(SAMPLE_GPUS.length).toBe(12));
 
-  it("inference() matches for every model on varied hardware and settings", () => {
+  it("inference() memory and fit match for every model on varied hardware and settings", () => {
     const next = settingsFactory(42);
     let cases = 0;
     for (const m of MODELS) {
       for (const g of SAMPLE_GPUS) {
         const s = next();
         const nOverride = cases % 4 === 0 ? [1, 2, 8][cases % 3] : undefined;
-        expectSame(engine.inference(s, g, m, nOverride), original.inference(s, g, m, nOverride), `${m.id}@${g.id}`);
+        expectSame(memoryOf(engine.inference(s, g, m, nOverride)), memoryOf(original.inference(s, g, forOriginal(m), nOverride)), `${m.id}@${g.id}`);
         cases++;
       }
     }
     expect(cases).toBe(MODELS.length * SAMPLE_GPUS.length);
   });
 
-  it("minGpus() and compareAll() match", () => {
+  it("minGpus() and compareAll() pick the same GPU counts", () => {
     const next = settingsFactory(7);
     for (const m of MODELS.filter((_, i) => i % 6 === 0)) {
       const s = { ...next(), hw: "single" as const };
-      for (const g of SAMPLE_GPUS) expectSame(engine.minGpus(s, g, m), original.minGpus(s, g, m), `minGpus ${m.id}@${g.id}`);
+      for (const g of SAMPLE_GPUS) expect(engine.minGpus(s, g, m).n, `minGpus ${m.id}@${g.id}`).toBe(original.minGpus(s, g, forOriginal(m)).n);
     }
     const s = next();
     for (const id of ["llama-3.3-70b", "deepseek-v3", "qwen3-8b"]) {
       const m = MODELS.find((x) => x.id === id) as Model;
-      expectSame(engine.compareAll(s, GPUS, m), original.compareAll(s, GPUS, m), `compareAll ${id}`);
+      const pick = (rows: { gpu: Gpu; fits: boolean; ratio: number }[]) => rows.map((x) => ({ id: x.gpu.id, fits: x.fits, ratio: x.ratio }));
+      expectSame(pick(engine.compareAll(s, GPUS, m)), pick(original.compareAll(s, GPUS, forOriginal(m))), `compareAll ${id}`);
     }
   });
 
@@ -172,7 +197,9 @@ describe("engine parity with the original planner", () => {
     for (const m of MODELS) {
       for (const g of SAMPLE_GPUS.slice(0, 6)) {
         const s = next();
-        expectSame(engine.finetune(s, g, m), original.finetune(s, g, m), `ft ${m.id}@${g.id}`);
+        const a = engine.finetune(s, g, m),
+          b = original.finetune(s, g, forOriginal(m));
+        expectSame({ ...a, model: { ...a.model, embedParams: 0 } }, { ...b, model: { ...b.model, embedParams: 0 } }, `ft ${m.id}@${g.id}`);
       }
     }
   });

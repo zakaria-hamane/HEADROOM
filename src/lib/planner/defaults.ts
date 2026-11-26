@@ -19,7 +19,11 @@ export interface OffloadState {
   exec: "cpu" | "pcie";
 }
 
+/** Version of the saved state format. 1 (no field): saved before compute precision had "auto", when "fp16" was the default. */
+export const STATE_VERSION = 2;
+
 export interface PlannerState {
+  version: number;
   mode: Mode;
   modelId: string;
   custom: Model | null;
@@ -41,6 +45,10 @@ export interface PlannerState {
   seq: number;
   out: number;
   prefix: number;
+  /** agent workflow: LLM calls per question in a chain (1 = plain chat / RAG), tokens each earlier agent writes, tool time between calls */
+  agentSteps: number;
+  stepOut: number;
+  toolMs: number;
   offload: OffloadState;
   host: string;
   usable: number;
@@ -53,7 +61,7 @@ export interface PlannerState {
   kvMode: "conservative" | "exact";
   swa: boolean;
   keep16: boolean;
-  prec: "fp16" | "eight" | "four";
+  prec: "auto" | "fp16" | "eight" | "four";
   other: number;
   ramEff: number;
   cpuTflops: number;
@@ -149,6 +157,7 @@ export function presetStack(keys: string[]): StackItem[] {
 }
 
 export const DEFAULT_STATE: PlannerState = {
+  version: STATE_VERSION,
   mode: "inf",
   modelId: DEFAULT_MODEL_ID,
   custom: null,
@@ -165,11 +174,14 @@ export const DEFAULT_STATE: PlannerState = {
   tp: 8,
   pp: 2,
   net: "ib400",
-  users: 200,
+  users: 25,
   batch: 1,
   seq: 8192,
   out: 512,
   prefix: 0,
+  agentSteps: 1,
+  stepOut: 256,
+  toolMs: 500,
   offload: { on: false, by: "layers", layers: 0, pct: 0, kv: true, target: "ram", exec: "cpu" },
   host: "dual24",
   usable: 0.85,
@@ -182,7 +194,7 @@ export const DEFAULT_STATE: PlannerState = {
   kvMode: "conservative",
   swa: true,
   keep16: true,
-  prec: "fp16",
+  prec: "auto",
   other: 0,
   ramEff: 0.78,
   cpuTflops: 8,

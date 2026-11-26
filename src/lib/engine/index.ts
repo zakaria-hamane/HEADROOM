@@ -24,7 +24,8 @@ export const WQ: Record<string, WeightFormat> = {
   bf16: { l: "BF16 / FP16", b: 16, c: "fp16" },
   fp8: { l: "FP8 (W8A8)", b: 8, c: "fp8", keep16: true },
   int8: { l: "INT8 (W8A8 / W8A16)", b: 8, c: "int8", keep16: true },
-  awq: { l: "INT4 AWQ / GPTQ", b: 4.25, c: "fp16", keep16: true },
+  // group 128: 4 bits + 16-bit scale and 4-bit zero per 128 weights (hugging-quants Llama 3.1 8B AWQ checkpoint matches exactly)
+  awq: { l: "INT4 AWQ / GPTQ", b: 4.156, c: "fp16", keep16: true },
   nvfp4: { l: "NVFP4", b: 4.5, c: "fp4", keep16: true },
   mxfp4: { l: "MXFP4", b: 4.25, c: "fp4", keep16: true },
   q8_0: { l: "GGUF Q8_0", b: 8.5, c: "fp16", gguf: true },
@@ -147,6 +148,10 @@ export interface EngineSettings {
   seq?: number;
   out?: number;
   prefix?: number;
+  /** agent workflow: LLM calls per question in a chain, tokens each earlier agent writes, tool time between calls (ms) */
+  agentSteps?: number;
+  stepOut?: number;
+  toolMs?: number;
   offload?: OffloadSettings;
   host?: string;
   usable?: number;
@@ -245,8 +250,9 @@ export function normModel(m: Model): NormModel {
   o.params = num(o.params, 7);
   o.activeParams = num(o.activeParams, o.params);
   o.maxCtx = num(o.maxCtx, 131072);
-  o.embedParams = num(o.embedParams, (o.vocab * o.hidden) / 1e9);
   o.tied = !!o.tied;
+  // Total embedding parameters: input table + LM head (one shared matrix when tied), as the catalog stores them.
+  o.embedParams = num(o.embedParams, (o.vocab * o.hidden * (o.tied ? 1 : 2)) / 1e9);
   const ll = o.linearLayers;
   if (ll && typeof ll === "object") {
     o.linearN = num(ll.layers, 0);
@@ -268,10 +274,24 @@ export function expertParams(m: NormModel): number {
 }
 
 export function weightsGiB(m: NormModel, q: { b: number; keep16?: boolean }, keep16: boolean): number {
-  const emb = m.embedParams * (m.tied ? 1 : 2),
+  const emb = Math.min(m.params, m.embedParams),
     body = Math.max(0, m.params - emb);
-  const embBits = keep16 && q.keep16 ? 16 : q.b;
-  return ((body * q.b + emb * embBits) * 1e9) / 8 / GiB;
+  return ((body * q.b + emb * embBits(q, keep16)) * 1e9) / 8 / GiB;
+}
+
+function embBits(q: { b: number; keep16?: boolean }, keep16: boolean): number {
+  return keep16 && q.keep16 ? 16 : q.b;
+}
+
+/** Billions of parameters only looked up, never multiplied: the input embedding table of an untied model.
+ *  (A tied table is also the LM head, so it is read and multiplied every step.) */
+export function lookupParams(m: NormModel): number {
+  return m.tied ? 0 : Math.min(m.params, m.embedParams) / 2;
+}
+
+/** Parameters that cost 2 FLOPs per token: active parameters minus the input lookup table. */
+function matmulParams(m: NormModel): number {
+  return Math.max(0, m.activeParams - lookupParams(m));
 }
 
 function attnLayers(m: NormModel): number {
@@ -346,13 +366,13 @@ function attnDim(m: NormModel): number {
     : m.heads * m.headDim;
 }
 
-/** FLOPs for one new token with `ctx` tokens already attended (decode), using active parameters. */
+/** FLOPs for one new token with `ctx` tokens already attended (decode): 2 per multiplied parameter + attention. */
 export function decodeFlops(m: NormModel, ctx: number, swa: boolean): number {
   const A = attnLayers(m),
     sw = m.swa && m.swa.layers ? Math.min(A, m.swa.layers) : 0,
     d = attnDim(m);
   const att = 4 * d * ((A - sw) * ctx + sw * (swa && m.swa ? Math.min(ctx, m.swa.window as number) : ctx));
-  return 2 * m.activeParams * 1e9 + att;
+  return 2 * matmulParams(m) * 1e9 + att;
 }
 
 /** FLOPs to read a prompt of P new tokens after `pre` cached tokens. */
@@ -362,11 +382,13 @@ export function prefillFlops(m: NormModel, P: number, pre: number, swa: boolean)
     d = attnDim(m);
   const avg = pre + P / 2,
     win = swa && m.swa ? Math.min(avg, m.swa.window as number) : avg;
-  return P * (2 * m.activeParams * 1e9 + 4 * d * ((A - sw) * avg + sw * win));
+  return P * (2 * matmulParams(m) * 1e9 + 4 * d * ((A - sw) * avg + sw * win));
 }
 
+/** fabric: "scaleup" = NVLink / Infinity Fabric / ICI inside one domain, "pcie" = GPUs in one server without it, "net" = across servers. */
 export interface Link {
   kind: string;
+  fabric: "scaleup" | "pcie" | "net";
   bw: number;
   lat: number;
 }
@@ -377,29 +399,53 @@ function linkFor(g: Gpu, tp: number, perNode: number, net: string | undefined): 
   if (tp <= perNode && num(g.nvlinkGBs, 0) > 0 && tp <= num(g.linkDomain, 1))
     return {
       kind: g.vendor === "AMD" ? "Infinity Fabric" : g.vendor === "Google" ? "ICI" : "NVLink",
+      fabric: "scaleup",
       bw: (g.nvlinkGBs as number) / 2,
       lat: 5e-6,
     };
-  if (tp <= perNode) return { kind: "PCIe Gen" + (g.pcieGen || 4), bw: (pcieOf(g.pcieGen) || 25) * 0.8, lat: 12e-6 };
+  // NCCL over PCIe P2P measures ≈ 13–15 GB/s at 1 MB on Gen4 x16 (2× L40S), about 60% of the link.
+  if (tp <= perNode) return { kind: "PCIe Gen" + (g.pcieGen || 4), fabric: "pcie", bw: (pcieOf(g.pcieGen) || 25) * 0.6, lat: 8e-6 };
   const n = (net && NETS[net]) || NETS.ib400;
-  return { kind: n.l, bw: n.bw, lat: n.lat };
+  return { kind: n.l, fabric: "net", bw: n.bw, lat: n.lat };
 }
 /** Host link: PCIe x16, or NVLink-C2C (450 GB/s each way) on Grace superchips. */
 function hostLinkGBs(g: Gpu): number {
   return g.pcieGen ? pcieOf(g.pcieGen) || 25 : /^g[bh]\d/.test(g.id || "") ? 450 : 25;
 }
-function allReduce(msg: number, n: number, link: { bw: number; lat: number }): number {
-  return n > 1 ? (((2 * (n - 1)) / n) * msg) / (link.bw * 1e9) + 2 * (n - 1) * link.lat : 0;
+/** Fixed latency of one all-reduce over n GPUs.
+ *  NVLink-class: one-shot / custom kernels (vLLM, TensorRT-LLM, SGLang) measure ≈ 6–10 µs for decode-sized messages at 2–8 GPUs,
+ *  nearly flat in n. PCIe: NCCL P2P ≈ 6–8 µs at 2 GPUs, growing with every extra GPU. Network: ring, 2(n−1) hops. */
+export function allReduceLatency(n: number, link: Pick<Link, "fabric" | "lat">): number {
+  if (n <= 1) return 0;
+  if (link.fabric === "scaleup") return 5e-6 + 0.6e-6 * n;
+  if (link.fabric === "pcie") return 8e-6 * (n - 1);
+  return 2 * (n - 1) * link.lat;
 }
-function tflopsFor(g: Gpu, c: ComputeClass, prec: string | undefined): number {
-  const f16 = num(g.fp16, 0);
+export function allReduce(msg: number, n: number, link: Pick<Link, "fabric" | "bw" | "lat">): number {
+  return n > 1 ? (((2 * (n - 1)) / n) * msg) / (link.bw * 1e9) + allReduceLatency(n, link) : 0;
+}
+/** Share of the 16-bit MFU reached on low-precision tensor cores. NVIDIA NIM: FP8 reads prompts 1.44–1.71× faster than BF16
+ *  on H100, not 2×; Blackwell FP4 reaches ≈ 0.3–0.36 of FP4 peak. */
+export const LOWP_MFU: Record<ComputeClass, number> = { fp16: 1, fp8: 0.85, int8: 0.85, fp4: 0.7 };
+
+/** Tensor-core class used for the matrix maths. prec: "fp16" | "eight" | "four" forces it; "auto" (default) uses the weight
+ *  format's own class when the GPU has tensor cores for it, as vLLM / TensorRT-LLM do for W8A8 and NVFP4 / MXFP4 checkpoints. */
+export function computeClass(g: Gpu, c: ComputeClass, prec: string | undefined): ComputeClass {
   if (prec === "eight") {
-    if (c === "fp8" && g.fp8) return g.fp8;
-    if (c === "int8" && g.int8) return g.int8;
-    if (c === "fp4" && (g.fp8 || g.int8)) return (g.fp8 || g.int8) as number;
+    if (c === "fp8" && g.fp8) return "fp8";
+    if (c === "int8" && g.int8) return "int8";
+    if (c === "fp4" && (g.fp8 || g.int8)) return g.fp8 ? "fp8" : "int8";
+    return "fp16";
   }
-  if (prec === "four" && c === "fp4" && g.fp4) return g.fp4;
-  return f16;
+  if (prec === "four") return c === "fp4" && g.fp4 ? "fp4" : "fp16";
+  if (prec === "fp16") return "fp16";
+  if (c === "fp8" && g.fp8) return "fp8";
+  if (c === "int8" && g.int8) return "int8";
+  if (c === "fp4" && g.fp4) return "fp4";
+  return "fp16";
+}
+function tflopsOf(g: Gpu, cls: ComputeClass): number {
+  return num(cls === "fp16" ? g.fp16 : g[cls], 0);
 }
 
 export interface Topology {
@@ -492,29 +538,45 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const ratio = used / usableRep,
     fits = used <= usableRep + 1e-9 && T.valid;
   // compute / bandwidth
-  const tfPer = tflopsFor(g, q.c, s.prec),
+  const cls = computeClass(g, q.c, s.prec),
+    tfPer = tflopsOf(g, cls),
     TFrep = nRep * tfPer * 1e12;
+  // A user-set MFU is taken as is; the runtime default is lowered on 8-bit / 4-bit tensor cores.
+  const mfuEff = s.mfu != null && isFinite(s.mfu) ? mfu : mfu * LOWP_MFU[cls];
   const bw = num(g.bwGBs, 500) * 1e9 * eta;
-  const touched =
-    m.moe && m.moe.experts ? 1 - Math.pow(1 - Math.min(1, num(m.moe.active, 2) / m.moe.experts), Math.max(1, Br / pp)) : 1;
+  const swaOn = s.swa !== false;
   const Wexp_gpu = W_gpu * expFrac,
     Wdense_gpu = W_gpu - Wexp_gpu;
-  const bytesW = (Wdense_gpu + Wexp_gpu * touched) * GiB;
-  const bytesKV = kvOff ? 0 : Br * kvUserGpu * GiB;
-  const tMem = (bytesW / tp + bytesKV / (tp * pp)) / bw;
-  const Fdec = decodeFlops(m, S, s.swa !== false);
+  // the input embedding table is only looked up, never read in full
+  const lookupGiB = Math.min(Wdense_gpu, ((lookupParams(m) * 1e9 * embBits(q, s.keep16 !== false)) / 8 / GiB) * (1 - fW));
+
+  // Agent workflow: each question runs N LLM calls one after another. The first N − 1 agents read their prompt, write
+  // oStep tokens (tool calls, hand-offs) and wait toolSec for tools; the last one writes the answer (O tokens).
+  // Every call has the same context (S = prompt + its output). N = 1 is plain chat / RAG.
+  const N = Math.max(1, Math.min(50, Math.round(num(s.agentSteps, 1))));
+  const oStep = N > 1 ? Math.max(1, Math.min(S - 16, Math.round(num(s.stepOut, 256)))) : O;
+  const toolSec = N > 1 ? Math.max(0, num(s.toolMs, 0)) / 1000 : 0;
+  const Pstep = S - oStep,
+    preStep = Math.min(pre, Pstep);
+  const Inew = Math.max(0, P - pre),
+    InewStep = N > 1 ? Math.max(0, Pstep - preStep) : 0;
+  const Fpre = prefillFlops(m, Inew, pre, swaOn),
+    FpreStep = N > 1 ? prefillFlops(m, InewStep, preStep, swaOn) : 0;
+  const Otask = (N - 1) * oStep + O,
+    promptTask = (N - 1) * InewStep + Inew,
+    FpreTask = (N - 1) * FpreStep + Fpre;
+  const fPre = promptTask > 0 ? FpreTask / promptTask : 0;
+  // Writing users sit on average halfway through their output: KV read and attention use the average context.
+  const Lavg = Math.max(1, ((N - 1) * oStep * (Pstep + oStep / 2) + O * (P + O / 2)) / Otask);
+  const kvAvg = kvSeq(m, Lavg, kq.b, s.kvMode === "exact", swaOn, tp);
+  const Fdec = decodeFlops(m, Lavg, swaOn);
   const cpuExec = off && offS.exec !== "pcie" && offBytes > 0;
-  const attnShare = 1 - (2 * m.activeParams * 1e9) / Fdec;
+  const attnShare = 1 - (2 * matmulParams(m) * 1e9) / Fdec;
   const Fcpu = cpuExec ? Fdec * ((1 - attnShare) * fW + attnShare * (kvOff ? 1 : fW)) : 0;
-  const tComp = (Br * (Fdec - Fcpu)) / (TFrep * mfu);
   const link = linkFor(g, tp, T.perNode, s.net);
-  let tComm = 0,
-    tP2p = 0;
-  if (s.comm !== false && tp > 1) tComm = 2 * m.layers * allReduce((Br / pp) * m.hidden * 2, tp, link);
-  if (pp > 1) {
-    const pl = T.perNode >= tp * pp ? linkFor(g, 2, T.perNode, s.net) : (s.net && NETS[s.net]) || NETS.ib400;
-    tP2p = (pp - 1) * (pl.lat + ((Br / pp) * m.hidden * 2) / (pl.bw * 1e9));
-  }
+  const commFor = (tok: number) => (s.comm !== false && tp > 1 ? 2 * m.layers * allReduce((tok / pp) * m.hidden * 2, tp, link) : 0);
+  const pl = T.perNode >= tp * pp ? linkFor(g, 2, T.perNode, s.net) : (s.net && NETS[s.net]) || NETS.ib400;
+  const p2pFor = (tok: number) => (pp > 1 ? (pp - 1) * (pl.lat + ((tok / pp) * m.hidden * 2) / (pl.bw * 1e9)) : 0);
   let tOff = 0,
     tRam = 0,
     tCpu = 0,
@@ -536,29 +598,82 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     }
   }
   const tOvh = (E.ovh[0] + E.ovh[1] * m.layers * (s.graphs === false && E.graphs ? 3 : 1)) / 1000;
-  const tGpu = Math.max(tMem, tComp),
-    tStep = tGpu + tComm + tP2p + tOff + tOvh;
-  const speed = 1 / tStep,
-    thr = seqs * speed;
-  const bound = tOff > tGpu + tComm ? offBound : tComm + tP2p > tGpu ? "comm" : tComp > tMem ? "compute" : "bandwidth";
-  // first word
-  const k = Math.max(1, Math.round(users * num(s.burst, 0.05)));
-  const Fpre = prefillFlops(m, P - pre, pre, s.swa !== false);
-  const ppEff = pp > 1 ? pp * 0.9 : 1,
-    tfPre = tp * tfPer * 1e12 * ppEff * mfu;
-  const tPre = Fpre / tfPre;
-  const wFloor = (Math.ceil(Math.max(1, P - pre) / chunk) * (Wdense_gpu + Wexp_gpu) * GiB) / (tp * bw);
-  const prefComm =
-    s.comm !== false && tp > 1 ? 2 * m.layers * Math.ceil(Math.max(1, P - pre) / chunk) * allReduce(chunk * m.hidden * 2, tp, link) : 0;
+  // offloaded weights are streamed in for every prompt, and offloaded KV written out
   const hostLink = nRep * pcie;
   const kvWrite = kvOff ? (kvUserRam * (1 - prefixShare) * GiB) / (hostLink * 1e9) : 0;
   const wStream = W_off > 0 ? (W_off * GiB) / (Math.min(hostLink, offS.target === "nvme" ? num(s.nvme, 7) : Infinity) * 1e9) : 0;
+
+  // first token of one LLM call, read alone
+  const k = Math.max(1, Math.round(users * num(s.burst, 0.05)));
+  const ppEff = pp > 1 ? pp * 0.9 : 1,
+    tfPre = tp * tfPer * 1e12 * ppEff * mfuEff;
+  const wFloorFor = (I: number) => (Math.ceil(Math.max(1, I) / chunk) * (Wdense_gpu + Wexp_gpu) * GiB) / (tp * bw);
+  const prefCommFor = (I: number) =>
+    s.comm !== false && tp > 1 ? 2 * m.layers * Math.ceil(Math.max(1, I) / chunk) * allReduce(chunk * m.hidden * 2, tp, link) : 0;
+  const tPre = Fpre / tfPre,
+    wFloor = wFloorFor(Inew),
+    prefComm = prefCommFor(Inew);
   const one = Math.max(tPre, wFloor) + prefComm + kvWrite;
-  const ttft1 = one + wStream + num(s.overheadMs, 30) / 1000;
-  const ttftK = k * one + wStream + num(s.overheadMs, 30) / 1000;
+  const ovhS = num(s.overheadMs, 30) / 1000;
+  const callTtft1 = one + wStream + ovhS,
+    callTtftK = k * one + wStream + ovhS;
+  const stepTtft = N > 1 ? Math.max(FpreStep / tfPre, wFloorFor(InewStep)) + prefCommFor(InewStep) + kvWrite + wStream + ovhS : 0;
+
+  // One decode step as a writing user sees it, when each user spends a share f of the question writing: the batch is
+  // this user plus the others writing at that moment, (users − 1) × f. With continuous batching (chunked prefill), the
+  // other users' next prompts are read inside the same steps: per output token they bring promptTask ÷ Otask tokens.
+  const stepAt = (f: number) => {
+    const others = Br > 1 ? (Br - 1) * f : 0,
+      Bd = 1 + others;
+    const touched =
+      m.moe && m.moe.experts ? 1 - Math.pow(1 - Math.min(1, num(m.moe.active, 2) / m.moe.experts), Math.max(1, Bd / pp)) : 1;
+    const bytesW = (Wdense_gpu - lookupGiB + Wexp_gpu * touched) * GiB;
+    const bytesKV = kvOff ? 0 : Bd * kvAvg.stored;
+    const tMem = (bytesW / tp + bytesKV / (tp * pp)) / bw;
+    const promptTok = promptTask > 0 ? (others * promptTask) / Otask : 0;
+    const decWork = Bd * (Fdec - Fcpu),
+      promptWork = promptTok * fPre;
+    const tCompDec = decWork / (TFrep * mfuEff),
+      tComp = (decWork + promptWork) / (TFrep * mfuEff);
+    const tComm = commFor(Bd + promptTok),
+      tP2p = p2pFor(Bd + promptTok);
+    const tPromptIO = promptTask > 0 ? ((others * N) / Otask) * (wStream + kvWrite) : 0;
+    const tGpu = Math.max(tMem, tComp);
+    return {
+      touched, bytesW, bytesKV, tMem, tCompDec, tComp, tComm, tP2p, tPromptIO, tGpu, promptTok,
+      promptShare: decWork + promptWork > 0 ? promptWork / (decWork + promptWork) : 0,
+      tStep: tGpu + tComm + tP2p + tOff + tOvh + tPromptIO,
+      // the same step if no new prompts had to be read (the old "decode only" figure)
+      tStepDecode: Math.max(tMem, tCompDec) + commFor(Bd) + p2pFor(Bd) + tOff + tOvh,
+    };
+  };
+  // Every user always has a question in flight (Little's law). Users reading a prompt or waiting for tools are not
+  // writing: f = writing time ÷ question time, solved by fixed-point iteration.
+  const before = (x: { tStep: number }) => (N - 1) * (stepTtft + oStep * x.tStep + toolSec);
+  const cycleOf = (x: { tStep: number }) => before(x) + callTtft1 + O * x.tStep;
+  let f = 1,
+    cur = stepAt(f);
+  for (let i = 0; i < 40; i++) {
+    const next = (Otask * cur.tStep) / cycleOf(cur);
+    if (Math.abs(next - f) <= 1e-12) break;
+    f = 0.5 * (f + next);
+    cur = stepAt(f);
+  }
+  const Bd = Br * f; // users writing at once (average, per replica)
+  const { touched, bytesW, bytesKV, tMem, tComp, tComm, tP2p, tPromptIO, tGpu, tStep, tStepDecode, promptTok, promptShare } = cur;
+  const speed = 1 / tStep;
+  const bound =
+    tOff > tGpu + tComm ? offBound : tComm + tP2p > tGpu ? "comm" : tComp > tMem ? (promptShare >= 0.5 ? "prompts" : "compute") : "bandwidth";
+  // first word of the final answer: after the earlier agents' calls and tools
+  const ttft1 = before(cur) + callTtft1,
+    ttftK = before(cur) + callTtftK;
+  const cycle = cycleOf(cur);
+  const reqPerSec = seqs / cycle,
+    callsPerSec = reqPerSec * N,
+    thr = reqPerSec * Otask;
   // capacity
   const totalTF = T.G * tfPer;
-  const computeTF = (thr * Fdec) / 1e12,
+  const computeTF = (thr * Fdec + reqPerSec * FpreTask) / 1e12,
     share = computeTF / totalTF;
   const free = usableRep - (shared + other);
   const maxSeqs = kvOff ? Infinity : Math.max(0, Math.floor(free / Math.max(1e-9, kvMemPerSeq) + 1e-9)) * T.dp;
@@ -592,7 +707,9 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     W, W_gpu, W_off, fW, Ep, expFrac, touched, kv, kvUserGpu, kvUserRam,
     kvOff, KV_gpu, KV_off, offBytes, fw, graphs, comm, act, other,
     shared, llm, used, totalRep, total: T.G * memGB, usablePerGpu, usableRep,
-    ratio, fits, eta, mfu, tfPer, Fdec, Fcpu, Fpre, bytesW: bytesW / GiB, bytesKV: bytesKV / GiB,
+    ratio, fits, eta, mfu: mfuEff, cls, tfPer, Fdec, Fcpu, Fpre, bytesW: bytesW / GiB, bytesKV: bytesKV / GiB,
+    Lavg, Inew, promptTok, promptShare, tStepDecode, tPromptIO, reqPerSec, cycle, Bd,
+    agentSteps: N, oStep, Otask, toolSec, InewStep, promptTask, callTtft1, callTtftK, stepTtft, callsPerSec,
     tMem, tComp, tOvh, tComm, tP2p, tOff, tRam, tCpu, offBw, tStep, link,
     speed, thr, bound, cpuExec, k, tPre, wFloor, prefComm, kvWrite, wStream,
     ttft1, ttftK, computeTF, totalTF, share, maxSeqs,

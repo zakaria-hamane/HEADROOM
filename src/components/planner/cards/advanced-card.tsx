@@ -86,11 +86,13 @@ export function AdvancedCard() {
               value={state.prec}
               onChange={(v) => set("prec", v)}
               options={[
+                { value: "auto", label: "Auto" },
                 { value: "fp16", label: "16-bit" },
                 { value: "eight", label: "8-bit tensor cores (W8A8)" },
                 { value: "four", label: "4-bit tensor cores" },
               ]}
             />
+            <Hint>Auto uses 8-bit or 4-bit tensor cores when both the weight format and the GPU support them, as vLLM and TensorRT-LLM do.</Hint>
           </div>
           <div className="mt-3 grid gap-1.5">
             <span className="text-xs font-semibold text-muted">KV cache layout</span>

@@ -1,4 +1,4 @@
-import { GiB, OPTIM, roundUp, STD_RAM } from "@/lib/engine";
+import { GiB, lookupParams, OPTIM, roundUp, STD_RAM } from "@/lib/engine";
 import type { FtRun, InfRun } from "./compute";
 import type { PlannerState } from "./defaults";
 import { fmtP, gb, money, ms, nf, pc, spd, tm } from "./format";
@@ -15,6 +15,10 @@ export function summaryText(state: PlannerState, inf: InfRun | null, ft: FtRun |
       "LLM sizing: " + r.model.name + " · " + r.q.l + " weights · " + r.kq.l + " KV cache · " + r.E.l,
       "Hardware: " + T.G + "× " + r.gpu.name + " (" + T.tp + " TP × " + T.pp + " PP × " + T.dp + " DP)",
       nf(r.users, 0) + " concurrent users · " + nf(r.S, 0) + " tokens of context · answers of " + nf(r.O, 0) + " tokens",
+      r.agentSteps > 1
+        ? "Agent workflow: " + r.agentSteps + " LLM calls per question (" + (r.agentSteps - 1) + " × " + nf(r.oStep, 0) + " tokens + " +
+          nf(r.toolSec * 1000, 0) + " ms" + " of tools, then the answer) · question done in " + tm(r.cycle) + " · " + nf(r.reqPerSec * 60, 1) + " questions per minute"
+        : null,
       "GPU memory: " + nf(r.used, 1) + " of " + nf(r.usableRep, 1) + " GB usable per replica (" + nf(r.ratio * 100, 0) + "%) · KV cache " +
         gb(r.kvUserGpu) + " per user" + (r.offBytes ? " · " + gb(r.offBytes) + " offloaded" : ""),
       "Speed: ≈ " + spd(r.speed) + " tokens/s per user · " + nf(r.thr, 0) + " tokens/s total · first word ≈ " + tm(r.ttft1) +
@@ -49,6 +53,7 @@ export interface FormulaItem {
 }
 
 const t = (text: string): Part => ({ text });
+const CLS_LABEL = { fp16: "16-bit", fp8: "FP8", int8: "INT8", fp4: "FP4" } as const;
 const b = (text: string): Part => ({ text, strong: true });
 
 /** "How it is calculated": every formula with the current numbers plugged in. */
@@ -92,35 +97,76 @@ export function formulas(state: PlannerState, inf: InfRun | null, ft: FtRun | nu
     });
     it.push({
       title: "FLOPs per new token",
-      formula: "2 × active parameters + attention over the context",
-      lines: [[t("2 × " + fmtP(m.activeParams) + " + attention = "), b(nf(r.Fdec / 1e9, 1) + " GFLOPs")]],
+      formula: "2 × multiplied parameters (active, minus the input embedding lookup) + attention over the average context (prompt + half the answer)",
+      lines: [[
+        t("2 × " + fmtP(Math.max(0, m.activeParams - lookupParams(m))) + " + attention over " + n0(r.Lavg) + " tokens = "),
+        b(nf(r.Fdec / 1e9, 1) + " GFLOPs"),
+      ]],
+    });
+    it.push({
+      title: "Prompts read between answers",
+      formula:
+        "continuous batching reads the other users' next prompts inside each answer's steps: prompt tokens per step = (users − 1) × new prompt tokens ÷ answer tokens",
+      lines: [[
+        t("(" + n0(r.Br) + " − 1) × " + n0(r.Inew) + " ÷ " + n0(r.O) + " = "),
+        b(n0(r.promptTok) + " prompt tokens per step"),
+        t(" → " + pc(r.promptShare) + " of the compute; without them a step would take " + ms(r.tStepDecode)),
+      ]],
     });
     it.push({
       title: "Time per token",
-      formula: "max(bytes read ÷ (bandwidth × efficiency), FLOPs ÷ compute) + communication + offload + runtime overhead",
+      formula:
+        "max(bytes read ÷ (bandwidth × efficiency), (answer FLOPs + prompt FLOPs) ÷ (TFLOPS × MFU)) + communication + offload + runtime overhead",
       lines: [[
         t("max(" + ms(r.tMem) + ", " + ms(r.tComp) + ")" + (r.tComm ? " + " + ms(r.tComm) + " TP" : "") + (r.tP2p ? " + " + ms(r.tP2p) + " PP" : "") +
-          (r.tOff ? " + " + ms(r.tOff) + " offload" : "") + " + " + ms(r.tOvh) + " overhead = "),
+          (r.tOff + r.tPromptIO ? " + " + ms(r.tOff + r.tPromptIO) + " offload" : "") + " + " + ms(r.tOvh) + " overhead = "),
         b(ms(r.tStep)),
         t(" → "),
         b(spd(r.speed) + " tok/s per user"),
+        t(" · each user: first word + " + n0(r.O) + " tokens = " + tm(r.cycle) + " per answer → " + nf(r.reqPerSec * 60, 1) + " answers per minute"),
       ]],
     });
     it.push({
       title: "First word",
       formula: "prompt FLOPs ÷ (TP × PP × TFLOPS × MFU), at least one weight read per prefill chunk, × prompts arriving together",
       lines: [[
-        t(nf(r.Fpre / 1e12, 1) + " TFLOP ÷ (" + T.tp + " × " + n0(r.tfPer) + " TFLOPS × " + pc(r.mfu) + ") = " + tm(r.tPre) +
+        t(nf(r.Fpre / 1e12, 1) + " TFLOP ÷ (" + T.tp + " × " + n0(r.tfPer) + " " + CLS_LABEL[r.cls] + " TFLOPS × " + pc(r.mfu) + ") = " + tm(r.tPre) +
           (r.prefComm ? " + " + tm(r.prefComm) + " TP traffic" : "") + " → one prompt "),
         b(tm(r.ttft1)),
         t(", " + r.k + " at once "),
         b(tm(r.ttftK)),
       ]],
     });
+    if (r.agentSteps > 1)
+      it.push({
+        title: "Agent workflow",
+        formula:
+          "answer starts = (calls − 1) × (first token + tokens written × time per token + tool time) + the last call's first token; " +
+          "question done = answer start + answer × time per token; questions per second = users ÷ question time; " +
+          "users writing at once = users × writing time ÷ question time",
+        lines: [
+          [
+            t("(" + r.agentSteps + " − 1) × (" + tm(r.stepTtft) + " + " + n0(r.oStep) + " × " + ms(r.tStep) + " + " + nf(r.toolSec * 1000, 0) + " ms" + ") + " +
+              tm(r.callTtft1) + " = "),
+            b(tm(r.ttft1)),
+            t(" · + " + n0(r.O) + " × " + ms(r.tStep) + " = "),
+            b(tm(r.cycle) + " per question"),
+          ],
+          [
+            t(n0(r.users) + " users ÷ " + tm(r.cycle) + " = "),
+            b(nf(r.reqPerSec * 60, 1) + " questions per minute"),
+            t(" (" + nf(r.callsPerSec * 60, 0) + " LLM calls) · " + nf(r.Bd * T.dp, 1) + " users writing at once"),
+          ],
+        ],
+      });
     it.push({
       title: "Cost per 1M tokens",
-      formula: "(GPU price × GPUs + power × electricity) ÷ (tokens per hour × utilization)",
-      lines: [[t(money(r.costHr) + "/h ÷ (" + n0(r.thr * 3600) + " × " + pc(r.util) + ") × 10⁶ = "), b(money(r.perMTok))]],
+      formula: "(GPU price × GPUs + power × electricity) ÷ (output tokens per hour × utilization); prompt reading is in the hourly output",
+      lines: [[
+        t(money(r.costHr) + "/h ÷ (" + n0(r.thr * 3600) + " × " + pc(r.util) + ") × 10⁶ = "),
+        b(money(r.perMTok)),
+        t(r.reqPerSec > 0 ? " · " + money((r.costHr / (r.reqPerSec * 3600 * r.util)) * 1000) + " per 1,000 " + (r.agentSteps > 1 ? "questions" : "answers") : ""),
+      ]],
     });
     if (ST && ST.rows.length)
       it.push({

@@ -1,6 +1,6 @@
 import { ENGINES, HOSTS, KQ, NETS, OPTIM, WQ, type Gpu, type Model, type StackItem } from "@/lib/engine";
 import { COMPANION_INDEX, GPU_INDEX, GPUS, MODEL_INDEX, MODELS } from "@/lib/catalog";
-import { defaultState, DEFAULT_STATE, type PlannerState } from "./defaults";
+import { defaultState, DEFAULT_STATE, STATE_VERSION, type PlannerState } from "./defaults";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -88,7 +88,10 @@ export function sanitizeState(input: unknown): PlannerState {
   if (!HOSTS[s.host]) s.host = DEFAULT_STATE.host;
   if (!OPTIM[s.optim]) s.optim = DEFAULT_STATE.optim;
   s.kvMode = oneOf(s.kvMode, ["conservative", "exact"], "conservative");
-  s.prec = oneOf(s.prec, ["fp16", "eight", "four"], "fp16");
+  s.prec = oneOf(s.prec, ["auto", "fp16", "eight", "four"], "auto");
+  // Plans and links saved before "auto" existed carry the old default "fp16": give them the new default.
+  if (!(typeof input.version === "number" && input.version >= 2) && s.prec === "fp16") s.prec = "auto";
+  s.version = STATE_VERSION;
   s.method = oneOf(s.method, ["full", "lora", "qlora"], "lora");
   s.ftPrec = oneOf(s.ftPrec, ["mixed", "pure", "fp32"], "mixed");
   s.loraTargets = oneOf(s.loraTargets, ["attn", "all"], "all");
@@ -98,6 +101,9 @@ export function sanitizeState(input: unknown): PlannerState {
   s.offload.exec = oneOf(s.offload.exec, ["cpu", "pcie"], "cpu");
   s.users = Math.min(100000, Math.max(1, Math.round(s.users) || 1));
   s.seq = Math.min(4194304, Math.max(64, Math.round(s.seq) || 8192));
+  s.agentSteps = Math.min(50, Math.max(1, Math.round(s.agentSteps) || 1));
+  s.stepOut = Math.min(65536, Math.max(1, Math.round(s.stepOut) || 256));
+  s.toolMs = Math.min(600000, Math.max(0, s.toolMs || 0));
   return s;
 }
 
