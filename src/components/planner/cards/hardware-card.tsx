@@ -9,7 +9,7 @@ import { usePlanner } from "@/components/planner/context";
 import { Disclosure, NumberField, NumberInput, SpecGrid } from "@/components/planner/inputs";
 import { Picker } from "@/components/planner/picker";
 import { GPUS, SEGMENT_LABEL } from "@/lib/catalog";
-import { NETS, single, type Gpu } from "@/lib/engine";
+import { migProfiles, NETS, single, type Gpu } from "@/lib/engine";
 import { CUSTOM_GPU_FIELDS, GPU_COUNTS } from "@/lib/planner/defaults";
 import { nf } from "@/lib/planner/format";
 import { gpuSpecs, gpuSub } from "@/lib/planner/specs";
@@ -45,8 +45,20 @@ export function HardwareCard() {
       return { ...s, customGpu: base, gpuId: "custom" };
     });
 
+  const profiles = inf && state.hw === "single" ? migProfiles(gpu) : [];
+  const mig = inf ? inf.mig : null;
   let hint = "";
-  if (state.hw === "single") {
+  if (mig) {
+    hint = state.autoN
+      ? fitN
+        ? `Auto picked ${G}: the smallest count that fits`
+        : "The model doesn't fit in one slice: pick a larger slice"
+      : fitN
+        ? fitN === G
+          ? "The smallest count that fits"
+          : `Smallest count that fits: ${fitN}`
+        : "The model doesn't fit in one slice";
+  } else if (state.hw === "single") {
     if (inf) {
       hint = state.autoN
         ? fitN
@@ -60,7 +72,7 @@ export function HardwareCard() {
     } else if (state.autoN) hint = fitN ? `Auto picked ${G}: the smallest count that fits` : "Needs more than 16 GPUs";
   }
 
-  const counts = single(gpu) ? [1] : [...GPU_COUNTS];
+  const counts = single(gpu) && !(inf && inf.mig) ? [1] : [...GPU_COUNTS];
 
   return (
     <Card>
@@ -123,14 +135,51 @@ export function HardwareCard() {
         />
       </div>
 
+      {profiles.length ? (
+        <div className="mt-3 grid gap-1.5">
+          <label htmlFor={fid("mig")} className="text-xs font-semibold text-muted">
+            Split each GPU into slices (NVIDIA MIG)
+          </label>
+          <Select id={fid("mig")} value={profiles.some((p) => p.name === state.mig) ? state.mig : ""} onChange={(e) => set("mig", e.target.value)}>
+            <option value="">No: whole GPUs</option>
+            {profiles.map((p) => (
+              <option key={p.name} value={p.name}>
+                {`${p.name} · ${nf((gpu.memGB || 0) * p.mem, 0)} GB · ${p.smText} of the compute · up to ${p.max} per GPU`}
+              </option>
+            ))}
+          </Select>
+          <Hint>
+            Each slice has its own memory, bandwidth and compute, and runs its own copy of the model. The RAG &amp; agent models get the smallest
+            slice that holds them. Cost and power count your share of each GPU.
+          </Hint>
+          {mig ? (
+            <p className="font-mono text-[12.5px] text-muted">
+              <b className="text-fg">
+                {mig.slices} × {mig.profile.name}
+              </b>{" "}
+              for the LLM
+              {mig.rag ? (
+                <>
+                  {" "}
+                  + <b className="text-fg">1 × {mig.rag.name}</b> for the RAG &amp; agent models
+                </>
+              ) : mig.ragShare ? (
+                <> + a whole GPU for the RAG &amp; agent models</>
+              ) : null}{" "}
+              ≈ <b className="text-fg">{mig.gpus}</b> GPU{mig.gpus > 1 ? "s" : ""}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
       {state.hw === "single" ? (
         <div className="mt-3 grid gap-1.5">
           <div className="flex items-center justify-between gap-2.5">
-            <span className="text-xs font-semibold text-muted">Number of GPUs</span>
+            <span className="text-xs font-semibold text-muted">{mig ? "Model copies (one per slice)" : "Number of GPUs"}</span>
             <Hint className={fitN ? "" : "text-red"}>{hint}</Hint>
           </div>
           <Segmented<number | "auto">
-            label="Number of GPUs"
+            label={mig ? "Model copies" : "Number of GPUs"}
             value={state.autoN ? "auto" : state.n}
             onChange={(v) => (v === "auto" ? set("autoN", true) : patch({ autoN: false, n: v }))}
             options={[

@@ -295,6 +295,13 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
   const pills = [
     { text: r.kvOff ? `LLM ${gb(r.shared)} on GPU · KV cache in RAM` : `LLM ${gb(r.shared)} shared + ${gb(r.kvUserGpu * (1 - r.pre / r.S))} per user` },
     ...(r.offBytes > 0 ? [{ text: `Offloaded to ${state.offload.target === "nvme" ? "NVMe" : "RAM"}: ${gb(r.offBytes)}`, warm: true }] : []),
+    ...(r.mig
+      ? [
+          {
+            text: `MIG: ${r.mig.slices} × ${r.mig.profile.name}${r.mig.rag ? ` + ${r.mig.rag.name} for RAG` : r.mig.ragShare ? " + 1 GPU for RAG" : ""} ≈ ${r.mig.gpus} GPU${r.mig.gpus > 1 ? "s" : ""}`,
+          },
+        ]
+      : []),
   ];
   const companionsGpu = ST.rows.reduce((a, x) => a + x.gpuMem, 0);
   const parts: BreakdownPart[] = [
@@ -302,7 +309,8 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
     { name: "KV cache", value: r.KV_gpu, color: SERIES[1] },
     { name: "Runtime, CUDA graphs & buffers", value: r.fw + r.graphs + r.comm, color: SERIES[2] },
     { name: "Activations", value: r.act, color: SERIES[3] },
-    { name: "RAG & agent models", value: companionsGpu, color: SERIES[4] },
+    // on MIG the RAG & agent models sit on their own slice, not in the LLM's
+    { name: "RAG & agent models", value: r.mig ? 0 : companionsGpu, color: SERIES[4] },
     { name: "Other GPU memory", value: +state.other || 0, color: SERIES[5] },
   ];
   const warn = [...r.warn];
@@ -328,9 +336,9 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
         ratio={r.ratio}
         used={r.used}
         ofText={`of ${nf(r.usableRep, 1)} GB usable${T.dp > 1 ? " per replica" : ""}`}
-        detail={`${nf(r.totalRep, 0)} GB on ${T.rep}× ${gpuLabel(g)}${T.dp > 1 ? ` per replica · ${T.dp} replicas (${T.G} GPUs)` : ""} · ${nf(r.usablePerGpu, 1)} GB usable per GPU · runtime: ${r.E.l}`}
+        detail={`${nf(r.totalRep, 0)} GB on ${T.rep}× ${gpuLabel(g)}${T.dp > 1 ? ` per replica · ${T.dp} ${r.mig ? "copies" : "replicas"} (${T.G} ${r.mig ? "slices" : "GPUs"})` : ""} · ${nf(r.usablePerGpu, 1)} GB usable per ${r.mig ? "slice" : "GPU"} · runtime: ${r.E.l}`}
         pills={pills}
-        note={r.kvOff ? "User count limited by RAM, not GPU memory." : `Room for ≈ ${nf(r.maxSeqs, 0)} conversations of ${nf(r.S, 0)} tokens on ${T.dp > 1 ? `the ${T.G} GPUs` : "these GPUs"}.`}
+        note={r.kvOff ? "User count limited by RAM, not GPU memory." : `Room for ≈ ${nf(r.maxSeqs, 0)} conversations of ${nf(r.S, 0)} tokens on ${T.dp > 1 ? `the ${T.G} ${r.mig ? "slices" : "GPUs"}` : r.mig ? "this slice" : "these GPUs"}.`}
       />
       <div className={cn("mt-4 grid grid-cols-2 gap-2.5", !r.fits && "opacity-55")}>
         <StatTile label="Speed per user" value={r.speed} format={(v) => `${spd(v)} tok/s`} sub={`${nf(1000 / r.speed, 0)} ms per token`} />
@@ -422,7 +430,7 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
       <MiniGrid
         cols={3}
         items={[
-          ["GPUs", `${T.G}× ${gpuLabel(g)}`],
+          ["GPUs", r.mig ? `${r.mig.gpus}× ${gpuLabel(r.mig.whole)} (MIG)` : `${T.G}× ${gpuLabel(g)}`],
           ["CPU", `${r.cores} cores`],
           ["RAM", `${roundUp(r.ramNeed + ST.ram, STD_RAM)} GB`],
         ]}
@@ -532,7 +540,7 @@ function LiveSummary({ text }: { text: string }) {
 export function ResultsPanel() {
   const { state, results, resultsRef } = usePlanner();
   const summary = results.inf
-    ? `${memoryStatus(results.inf.ratio).label}: ${nf(results.inf.ratio * 100, 0)}% of usable memory on ${results.inf.T.G} GPUs, ${spd(results.inf.speed)} tokens per second per user.`
+    ? `${memoryStatus(results.inf.ratio).label}: ${nf(results.inf.ratio * 100, 0)}% of usable memory on ${results.inf.T.G} ${results.inf.mig ? "MIG slices" : "GPUs"}, ${spd(results.inf.speed)} tokens per second per user.`
     : `${memoryStatus(results.ft.ratio).label}: ${nf(results.ft.ratio * 100, 0)}% of usable memory per GPU on ${results.ft.G} GPUs, about ${duration(results.ft.time)} of training.`;
   return (
     <Card ref={resultsRef} className="scroll-mt-20 p-5" aria-label="Results">

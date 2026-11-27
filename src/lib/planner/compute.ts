@@ -4,13 +4,18 @@ import {
   finetune,
   HOSTS,
   inference,
+  migProfiles,
   minGpus,
   single,
+  sliceGpu,
+  sliceShare,
+  smallestSlice,
   stack,
   type EngineSettings,
   type FinetuneResult,
   type Gpu,
   type InferenceResult,
+  type MigProfile,
   type Model,
   type StackContext,
   type StackResult,
@@ -20,8 +25,18 @@ import type { PlanSummary } from "@/db/schema";
 import { GPU_COUNTS, USERS_STEPS, type PlannerState } from "./defaults";
 import { currentGpu, currentModel } from "./state";
 
+/** A plan on MIG slices: `slices` model copies on `profile`, the RAG & agent models on their own slice, `gpus` physical GPUs. */
+export interface MigPlan {
+  profile: MigProfile;
+  slices: number;
+  rag: MigProfile | null;
+  ragShare: number;
+  gpus: number;
+  whole: Gpu;
+}
+
 /** llmLoad: questions per second asked of the LLM (users × questions per user per minute) ÷ answers per second it can finish. */
-export type InfRun = InferenceResult & { fitN: number | null; st: StackResult; llmLoad: number };
+export type InfRun = InferenceResult & { fitN: number | null; st: StackResult; llmLoad: number; mig: MigPlan | null };
 export type FtRun = FinetuneResult & { fitN: number | null };
 export type PlannerResults = { mode: "inf"; inf: InfRun; ft: null } | { mode: "ft"; inf: null; ft: FtRun };
 
@@ -49,7 +64,64 @@ export function inferenceSettings(state: PlannerState, stackGpuMem: number): Eng
   return { ...rest, offload: state.offload, other: (+state.other || 0) + stackGpuMem };
 }
 
+/** The MIG profile this plan uses, if any: single server, inference, a GPU that supports it. */
+export function migSetup(state: PlannerState): { g: Gpu; p: MigProfile } | null {
+  if (state.mode !== "inf" || state.hw !== "single" || !state.mig) return null;
+  const g = currentGpu(state),
+    p = migProfiles(g).find((x) => x.name === state.mig);
+  return p ? { g, p } : null;
+}
+
+/** Engine input for n model copies, one per MIG slice (no tensor parallelism across slices). */
+function migSettings(state: PlannerState, p: MigProfile, n: number): EngineSettings {
+  const s = inferenceSettings(state, 0);
+  return { ...s, hw: "cluster", nodes: 1, perNode: n, tp: 1, pp: 1, price: state.price != null ? state.price * sliceShare(p) : null };
+}
+
+const MAX_SLICES = 64;
+
+function runMig(state: PlannerState, g: Gpu, p: MigProfile): InfRun {
+  const m = currentModel(state),
+    sg = sliceGpu(g, p);
+  // The RAG & agent models get the smallest slice that holds them, so they don't take memory from every model copy.
+  const first = stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, 1));
+  const usable = state.usable || 0.9;
+  const ragSlice = first.gpuMem > 0 ? smallestSlice(g, first.gpuMem, usable) : null;
+  const ragShare = first.gpuMem > 0 ? (ragSlice ? sliceShare(ragSlice) : 1) : 0;
+  const ragGpu = ragSlice ? sliceGpu(g, ragSlice) : g;
+  const run = (n: number) => inference(migSettings(state, p, n), sg, m);
+  let fitN: number | null = null;
+  for (let n = 1; n <= MAX_SLICES; n++)
+    if (run(n).fits) {
+      fitN = n;
+      break;
+    }
+  const n = state.autoN ? fitN || 16 : Math.max(1, state.n);
+  const R = run(n);
+  const st = stack(state.stack, COMPANION_INDEX, ragGpu, stackCtx(state, ragGpu, 1));
+  if (ragShare > 0) {
+    // add the RAG slice's price and power to the plan
+    const price = state.price != null ? state.price : g.priceHr || 0;
+    const power = (g.tdpW || (g.unified ? 120 : 300)) * ragShare * (state.powerLoad ?? 0.8) * (1 + (state.hostOverhead ?? 0.15));
+    R.power += power;
+    R.costHr += ragShare * price + (power / 1000) * (state.kwh ?? 0.12);
+    const tokensHr = R.thr * 3600 * R.util;
+    R.perMTok = tokensHr > 0 ? (R.costHr / tokensHr) * 1e6 : Infinity;
+    R.kwhPerMTok = R.thr > 0 ? (R.power / 1000 / (R.thr * 3600)) * 1e6 : Infinity;
+  }
+  // physical GPUs: slices must fit in both the 8 memory slices and the 7 compute slices of each GPU
+  const memUse = n * p.mem + (ragSlice ? ragSlice.mem : ragShare),
+    smUse = n * p.sm + (ragSlice ? ragSlice.sm : ragShare);
+  const gpus = Math.ceil(Math.max(memUse, smUse) - 1e-9);
+  const llmLoad = R.reqPerSec > 0 ? st.qps / R.reqPerSec : Infinity;
+  if (!ragSlice && first.gpuMem > 0)
+    R.warn.push("The RAG & agent models don't fit in one slice of this GPU: they get a whole GPU of their own (counted).");
+  return Object.assign(R, { fitN, st, llmLoad, mig: { profile: p, slices: n, rag: ragSlice, ragShare, gpus, whole: g } });
+}
+
 export function runInference(state: PlannerState): InfRun {
+  const mig = migSetup(state);
+  if (mig) return runMig(state, mig.g, mig.p);
   const m = currentModel(state),
     g = currentGpu(state);
   const first = stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, 1));
@@ -66,7 +138,7 @@ export function runInference(state: PlannerState): InfRun {
   }
   const st = stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, R.T.G));
   const llmLoad = R.reqPerSec > 0 ? st.qps / R.reqPerSec : Infinity;
-  return Object.assign(R, { fitN, st, llmLoad });
+  return Object.assign(R, { fitN, st, llmLoad, mig: null });
 }
 
 function fitFinetune(s: EngineSettings, g: Gpu, m: Model): { best: FinetuneResult | null; result: FinetuneResult } {
@@ -168,15 +240,26 @@ export interface ScalingPoint {
   thr: number;
 }
 
-export function scalingSweep(state: PlannerState, gpus: number): ScalingPoint[] {
+/** The LLM run for a user count on fixed hardware (`gpus` = GPUs, or slices on MIG), as the planner sizes it. */
+function usersRunner(state: PlannerState, gpus: number): (users: number) => InferenceResult {
   const m = currentModel(state),
     g = currentGpu(state);
+  const mig = migSetup(state);
+  if (mig) {
+    const sg = sliceGpu(mig.g, mig.p),
+      base = migSettings(state, mig.p, gpus);
+    return (users) => inference({ ...base, users }, sg, m);
+  }
   const st = stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, 1));
   const base = inferenceSettings(state, st.gpuMem);
+  return (users) => (state.hw === "single" ? inference({ ...base, users }, g, m, gpus) : inference({ ...base, users }, g, m));
+}
+
+export function scalingSweep(state: PlannerState, gpus: number): ScalingPoint[] {
+  const run = usersRunner(state, gpus);
   const steps = [...new Set([...USERS_STEPS, state.users])].sort((a, b) => a - b);
   return steps.map((users) => {
-    const s = { ...base, users };
-    const r = state.hw === "single" ? inference(s, g, m, gpus) : inference(s, g, m);
+    const r = run(users);
     return { users, speed: r.speed, ttft: r.ttftK, ratio: r.ratio, fits: r.fits, thr: r.thr };
   });
 }
@@ -197,11 +280,7 @@ function lastTrue(ok: (u: number) => boolean, hi = 100000): number {
 
 /** On fixed hardware: how many concurrent users fit in memory, and how many still get reading-speed answers. */
 export function capacityLimits(state: PlannerState, gpus: number, readTps: number): { maxFit: number; maxReadable: number; max: number } {
-  const m = currentModel(state),
-    g = currentGpu(state);
-  const st = stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, 1));
-  const base = inferenceSettings(state, st.gpuMem);
-  const run = (users: number) => (state.hw === "single" ? inference({ ...base, users }, g, m, gpus) : inference({ ...base, users }, g, m));
+  const run = usersRunner(state, gpus);
   const max = 100000;
   return {
     maxFit: lastTrue((u) => run(u).fits, max),
@@ -228,7 +307,8 @@ export function planSummary(state: PlannerState): PlanSummary {
   }
   const r = runInference(state);
   return {
-    mode: "inf", model: model.name, gpu: gpu.name, gpus: r.T.G, fits: r.fits, ratio: r.ratio,
+    mode: "inf", model: model.name, gpu: r.mig ? `${gpu.name} (MIG ${r.mig.profile.name})` : gpu.name, gpus: r.mig ? r.mig.gpus : r.T.G,
+    fits: r.fits, ratio: r.ratio,
     usedGB: r.used, usableGB: r.usableRep, users: r.users, context: r.S, speed: r.speed, ttft: r.ttftK,
     throughput: r.thr, costHr: r.price ? r.costHr : null, perMTok: r.price && isFinite(r.perMTok) ? r.perMTok : null,
   };

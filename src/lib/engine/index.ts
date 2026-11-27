@@ -5,6 +5,7 @@
 import type { Companion, Gpu, Model, StackItem } from "./types";
 
 export type { Catalog, Companion, CompanionTask, Gpu, Model, StackItem } from "./types";
+export { MIG_PROFILES, migProfiles, sliceGpu, sliceShare, smallestSlice, type MigProfile } from "./mig";
 
 export const GiB = 1073741824;
 

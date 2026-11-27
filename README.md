@@ -86,6 +86,7 @@ Each model in the stack runs on the GPU with the LLM, on CPU + RAM, or as a host
 | **Guardrails** | 19, e.g. Llama Guard 3 and 4, Prompt Guard 2 | Memory, time per check, checks per question |
 | **Vision, PII, routers** | 23, e.g. Qwen2.5-VL, GLiNER, Presidio, Arch-Router | Memory, time per call |
 | **Agent workflows** | Agents that call each other in a chain, with tool calls in between | When the final answer starts, time per question, questions per minute, how many users are writing at once |
+| **GPU slices (NVIDIA MIG)** | Every MIG profile of A100, A30, H100, H200, GH200, B200, GB200, B300 and RTX PRO Blackwell, from NVIDIA's MIG guide | Model copies per slice, speed on the slice, a slice of its own for the RAG models, GPUs needed, your share of the cost |
 
 Then it adds everything up: total GPU memory (and RAM for models you move to the CPU), the stack's share of GPU compute at your question rate, and **question → first word = embedding + vector search + reranking + guardrail + the LLM's first token**.
 

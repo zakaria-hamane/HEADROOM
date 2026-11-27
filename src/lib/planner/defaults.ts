@@ -33,6 +33,8 @@ export interface PlannerState {
   kvq: string;
   engine: string;
   hw: "single" | "cluster";
+  /** NVIDIA MIG profile to split each GPU into ("" = whole GPUs). Single server, inference only. */
+  mig: string;
   n: number;
   autoN: boolean;
   nodes: number;
@@ -167,6 +169,7 @@ export const DEFAULT_STATE: PlannerState = {
   kvq: "fp8",
   engine: "auto",
   hw: "single",
+  mig: "",
   n: 8,
   autoN: true,
   nodes: 2,
