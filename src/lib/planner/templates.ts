@@ -14,7 +14,7 @@ export const TEMPLATES: PlanTemplate[] = [
   {
     id: "team-assistant",
     title: "Team assistant with RAG",
-    description: "Gemma 4 31B on L40S for 25 people asking at once, with embeddings, reranker and document parsing.",
+    description: "Qwen3.6-35B-A3B (FP8, thinking off) on L40S for 50 people asking at once, with embeddings, reranker and document parsing.",
     mode: "inf",
     apply: {},
   },

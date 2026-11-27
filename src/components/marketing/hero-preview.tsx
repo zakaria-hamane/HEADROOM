@@ -35,7 +35,8 @@ export function HeroPreview() {
         <div className="flex items-center justify-between gap-3 border-b border-line pb-3.5">
           <div className="min-w-0">
             <p className="truncate text-[13px] font-semibold">
-              {r.model.name} · INT8{stackRows.length ? ` + ${stackRows.length} RAG models` : ""}
+              {r.model.name} · {r.q.l.split(" ")[0]}
+              {stackRows.length ? ` + ${stackRows.length} RAG models` : ""}
             </p>
             <p className="truncate text-xs text-muted">
               {nf(r.users, 0)} users · {nf(r.S, 0)}-token context · {r.T.G}× {gpuLabel(r.gpu)}

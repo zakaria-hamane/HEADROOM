@@ -43,10 +43,10 @@ function originalRunInf(state: PlannerState) {
 describe("planner state", () => {
   it("defaults: the team-assistant plan", () => {
     const s = defaultState();
-    expect(s.modelId).toBe("gemma-4-31b");
+    expect(s.modelId).toBe("qwen3.6-35b-a3b");
     expect(s.gpuId).toBe("l40s");
     expect(s.stack.map((x) => x.id)).toEqual(["bge-m3", "bge-reranker-v2-m3", "granite-docling-258m"]);
-    expect(s.users).toBe(25);
+    expect(s.users).toBe(50);
     expect(s.seq).toBe(8192);
   });
 
@@ -62,10 +62,10 @@ describe("planner state", () => {
       stack: [{ id: "bge-m3", prec: "int8", place: "cpu", qTok: 32, junk: "x" }, { id: "unknown" }, 5],
       custom: { name: "Mine", params: 7, layers: Infinity, nested: { deep: { deeper: 1 } } },
     });
-    expect(s.users).toBe(25);
+    expect(s.users).toBe(50);
     expect(s.seq).toBe(16384);
-    expect(s.wq).toBe("int8");
-    expect(s.modelId).toBe("gemma-4-31b");
+    expect(s.wq).toBe("fp8");
+    expect(s.modelId).toBe("qwen3.6-35b-a3b");
     expect(s.gpuId).toBe("h100-sxm");
     expect(s.offload).toMatchObject({ on: true, target: "ram", layers: 4 });
     expect(s.stack).toEqual([{ id: "bge-m3", prec: "int8", place: "cpu", qTok: 32 }]);
@@ -145,7 +145,7 @@ describe("planner runs", () => {
     const sweep = scalingSweep(defaultState(), 4);
     expect(sweep[0].speed).toBeGreaterThan(sweep[sweep.length - 1].speed);
     const sum = planSummary(defaultState());
-    expect(sum).toMatchObject({ mode: "inf", model: "Gemma 4 31B", fits: true });
+    expect(sum).toMatchObject({ mode: "inf", model: "Qwen3.6 35B-A3B", fits: true });
     expect(planSummary({ ...defaultState(), mode: "ft" })).toMatchObject({ mode: "ft" });
   });
 });

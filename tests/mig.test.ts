@@ -39,7 +39,8 @@ describe("MIG profile tables", () => {
 });
 
 describe("planning on MIG slices", () => {
-  const base = { ...defaultState(), gpuId: "h100-nvl", users: 10 };
+  // pinned to a 31B dense model in INT8 so the slice counts below do not depend on the planner default
+  const base = { ...defaultState(), modelId: "gemma-4-31b", wq: "int8", gpuId: "h100-nvl", users: 10 };
 
   it("runs one model copy per slice and gives the RAG models their own slice", () => {
     const r = runInference({ ...base, mig: "3g.47gb" });

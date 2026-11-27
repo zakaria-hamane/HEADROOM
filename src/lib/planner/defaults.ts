@@ -109,7 +109,8 @@ function pickId(map: Record<string, unknown>, ids: string[], first: string): str
   return first;
 }
 
-export const DEFAULT_MODEL_ID = pickId(MODEL_INDEX, ["gemma-4-31b", "gemma-4-31b-it"], MODELS[0].id);
+/** Qwen3.6-35B-A3B: strongest measured tool use and long-context accuracy among small, fast (3B-active) open models, Apache-2.0, official FP8. See docs/default-model-research.md. */
+export const DEFAULT_MODEL_ID = pickId(MODEL_INDEX, ["qwen3.6-35b-a3b"], MODELS[0].id);
 export const DEFAULT_GPU_ID = pickId(GPU_INDEX, ["l40s", "nvidia-l40s"], GPUS[0].id);
 
 /** RAG & agent stack starting points. */
@@ -165,7 +166,7 @@ export const DEFAULT_STATE: PlannerState = {
   custom: null,
   gpuId: DEFAULT_GPU_ID,
   customGpu: null,
-  wq: "int8",
+  wq: "fp8",
   kvq: "fp8",
   engine: "auto",
   hw: "single",
@@ -177,7 +178,7 @@ export const DEFAULT_STATE: PlannerState = {
   tp: 8,
   pp: 2,
   net: "ib400",
-  users: 25,
+  users: 50,
   batch: 1,
   seq: 8192,
   out: 512,
