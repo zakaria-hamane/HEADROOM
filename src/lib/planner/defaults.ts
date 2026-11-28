@@ -191,7 +191,7 @@ export const DEFAULT_STATE: PlannerState = {
   tp: 8,
   pp: 2,
   net: "ib400",
-  users: 25,
+  users: 16,
   batch: 1,
   seq: 8192,
   out: 512,

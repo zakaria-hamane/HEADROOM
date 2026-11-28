@@ -6,17 +6,18 @@ import { defaultState, PRESETS, presetStack, READ_TPS, type PlannerState } from 
 import { colibriFewerGpus, compareInference, fitExpertShare, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
 import { currentGpu, currentModel, decodeSetup, encodeSetup, sanitizeState, setPath } from "@/lib/planner/state";
 import { templateState } from "@/lib/planner/templates";
+import { forOriginal } from "./fixtures/for-original";
 
 const require = createRequire(import.meta.url);
 const original = require("./fixtures/original-engine.cjs");
-// Intended engine changes since the port (see tests/engine.parity.test.ts): corrected embedding total and AWQ bits.
+// Intended engine changes since the port (see tests/engine.parity.test.ts): corrected embedding total, AWQ bits and
+// weights as the published checkpoints store them.
 original.WQ.awq.b = 4.156;
-const forOriginal = (m: ReturnType<typeof currentModel>) => (m.tied || m.embedParams == null ? m : { ...m, embedParams: m.embedParams / 2 });
 
 /** The original UI's runInf(), driven by the original engine. */
 function originalRunInf(state: PlannerState) {
   const g = currentGpu(state),
-    m = forOriginal(currentModel(state));
+    m = forOriginal(currentModel(state), state);
   // the runtime "auto" picks changed for NVFP4 without FP4 tensor cores (tests/engine.parity.test.ts, difference 4)
   const engKey = state.engine === "auto" ? autoEngine(state.wq, g) : state.engine;
   const E = original.ENGINES[engKey] || original.ENGINES.vllm;
@@ -52,7 +53,7 @@ describe("planner state", () => {
     expect(s.wq).toBe("nvfp4");
     expect([s.gpuId, s.mig, s.migRag]).toEqual(["h100-sxm", "3g.40gb", "shared"]);
     expect(s.stack.map((x) => x.id)).toEqual(["qwen3-embedding-0.6b", "bge-reranker-v2-m3"]);
-    expect(s.users).toBe(25);
+    expect(s.users).toBe(16);
     expect(s.seq).toBe(8192);
     // the old default stays one click away
     const l40s = templateState("team-assistant")!;
@@ -78,7 +79,7 @@ describe("planner state", () => {
       stack: [{ id: "bge-m3", prec: "int8", place: "cpu", qTok: 32, junk: "x" }, { id: "unknown" }, 5],
       custom: { name: "Mine", params: 7, layers: Infinity, nested: { deep: { deeper: 1 } } },
     });
-    expect(s.users).toBe(25); // the default
+    expect(s.users).toBe(16); // the default
     expect(s.seq).toBe(16384);
     expect(s.wq).toBe("nvfp4");
     expect(s.modelId).toBe("qwen3.6-35b-a3b");
@@ -127,7 +128,9 @@ describe("planner runs", () => {
       expect(mine.fitN).toBe(ref.fitN);
       expect(mine.T).toEqual(ref.T);
       // speeds, first word and cost changed on purpose: see tests/engine.calibration.test.ts
-      for (const k of ["used", "usableRep", "costHr", "maxSeqs", "cores", "ram"] as const) expect(mine[k], k).toBe(ref[k]);
+      // the original reaches the same weights through another embedding total: equal to rounding
+      for (const k of ["used", "usableRep"] as const) expect(Math.abs(mine[k] / ref[k] - 1), k).toBeLessThan(1e-12);
+      for (const k of ["costHr", "maxSeqs", "cores", "ram"] as const) expect(mine[k], k).toBe(ref[k]);
       expect(Number.isFinite(mine.llmLoad), "llmLoad").toBe(true);
       expect(mine.warn).toEqual(ref.warn);
       expect(mine.st.gpuMem).toBe(ref.st.gpuMem);

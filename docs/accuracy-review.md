@@ -6,7 +6,7 @@
 >
 > - **Time per token:** within −22% to +27% (was +2% to +148%).
 > - **First word for FP8 models:** within −1% to +13% (was +66% to +84%).
-> - **Weights:** within 1% of real checkpoints.
+> - **Weights:** within 1% of real checkpoints. Since 28 Nov 2026 that includes quantized MoE and hybrid builds, which keep more layers at higher precision. Group-32 AWQ builds are the exception, at −3% (see "Quantized MoE and hybrid checkpoints" below).
 >
 > The scorecard and the "What this means for the article" table describe the engine **before** the fixes. Fixes 5–9 are still open:
 > - bandwidth efficiency and AMD prompt efficiency;
@@ -249,6 +249,49 @@ The colibri toggle in the Offloading card models [colibri](https://github.com/Ju
 | DeepSeek V4 Flash int4, RTX 5080, 24 GB RAM cache, experts from NVMe | 1.5–1.6 tok/s | 1.35 tok/s | −13% |
 
 The RTX 3070 row sets one constant: 0.4 ms per layer for handing tokens from the GPU to the CPU's experts and back (`EXPERT_HANDOFF_MS`). Without it the engine gave about 60 tok/s. The NVMe row isn't fitted. Expert reads use 40% of the drive's rated speed (`NVME_EXPERT_EFF`), in line with the 2–6.4 GB/s colibri measures on 7 GB/s drives. The SFF card's compute isn't published, so the prompt row is a rough check. All of these are in `tests/engine.calibration.test.ts`.
+
+## Quantized MoE and hybrid checkpoints (28 Nov 2026)
+
+**What was wrong.** The engine counted every weight except the embeddings and LM head in the 4-bit format. Published builds of MoE and hybrid models keep more than that at higher precision, so Headroom undercounted them by up to 20%. NVIDIA's NVFP4 build of the default model, Qwen3.6-35B-A3B, is 23.4 GB on disk (21.8 GiB); Headroom counted 20.2 GiB.
+
+**What the checkpoints keep.** Read from the tensor headers of 33 quantized checkpoints and their BF16 originals (`https://huggingface.co/api/models/<id>/tree/main`, then each shard's safetensors header):
+- **Vision encoder:** BF16 in every quantized build, FP8 included.
+- **MTP layer:** BF16 in 4-bit builds; FP8 builds quantize it.
+- **NVIDIA NVFP4, hybrid models** (Qwen3.6, Qwen3.8, Nemotron 3.5; `quant_algo: MIXED_PRECISION`): feed-forward and LM head in NVFP4, attention and linear attention in FP8.
+- **NVIDIA NVFP4, MLA models** (DeepSeek V3, Kimi K2): attention in BF16.
+- **AWQ / GPTQ, hybrid MoE models** (Qwen3.5 / 3.6, Qwen3-Next): only the routed experts in INT4. Dense hybrids such as Qwen3.8-27B are quantized throughout.
+- **MXFP4** (gpt-oss): only the routed experts.
+- **MoE models with ordinary attention** (Qwen3 30B / 235B, GLM-4.5-Air): every linear layer in the format, as Headroom already assumed.
+
+**Fix.**
+- New catalog fields `encoderParams` and `mtpParams`, measured from the checkpoints for the models that have them.
+- Each 4-bit format in `WQ` carries the layouts above (`mixed`).
+- The expert tiers now move the routed experts' own bytes, not their share of all parameters.
+- The vision encoder and MTP layer are no longer read on every decode step: they are loaded, but text decoding without speculative decoding doesn't use them.
+- The "Count the layers checkpoints keep at higher precision" switch (Advanced settings) turns all of this off: every weight in the format, as before.
+
+| Checkpoint | File | Before | After |
+|---|---|---|---|
+| nvidia/Qwen3.6-35B-A3B-NVFP4 | 21.82 GiB | −7.4% | −0.2% |
+| nvidia/Qwen3.8-27B-NVFP4 | 20.42 GiB | −12.0% | −0.1% |
+| cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit | 23.25 GiB | −19.2% | −3.0% |
+| palmfuture/Qwen3.6-35B-A3B-GPTQ-Int4 | 22.74 GiB | −17.4% | −0.8% |
+| RedHatAI/Qwen3.8-27B-INT4 | 18.12 GiB | −6.5% | +0.3% |
+| openai/gpt-oss-20b (MXFP4) | 12.82 GiB | −6.9% | −0.1% |
+| nvidia/DeepSeek-V3-0324-NVFP4 | 394.5 GiB | −8.5% | 0.0% |
+| Qwen/Qwen3.6-35B-A3B-FP8 | 34.89 GiB | −1.3% | −0.1% |
+| nvidia/Llama-3.3-70B-Instruct-FP4 (dense) | 39.78 GiB | 0.0% | 0.0% |
+| nvidia/Qwen3-30B-A3B-NVFP4 (ordinary attention) | 16.85 GiB | −0.2% | −0.2% |
+
+These rows are in `tests/engine.calibration.test.ts`.
+
+**What's left.**
+- AWQ builds use group 32 or group 128. cyankiwi's group-32 experts are 4.63 bits where Headroom counts 4.16, hence −3%.
+- Other builders and older recipes keep other layouts. Headroom follows the most downloaded build:
+  - RedHatAI's NVFP4 Qwen3.6-35B-A3B keeps linear attention and the LM head in BF16, and is 6.6% larger than Headroom's count.
+  - NVIDIA's older Qwen3.5-122B-A10B build keeps everything but the experts in BF16: −7%.
+- Nemotron's experts have two matrices, not three, so the engine's expert count doesn't fit them. Its NVFP4 build stays 6% low (was 13%).
+- vLLM loads the MTP layer only when MTP speculative decoding is on, and can skip the vision encoder for text-only serving. The planner counts the file, so memory is slightly conservative without them.
 
 ## Method and caveats
 

@@ -65,10 +65,13 @@ export function formulas(state: PlannerState, inf: InfRun | null, ft: FtRun | nu
       T = r.T,
       n0 = (x: number) => nf(x, 0),
       ST = r.st;
+    const parts = r.wParts.some((p) => p.bits !== r.q.b)
+      ? r.wParts.map((p) => fmtP(p.params) + " " + p.part + " at " + p.bits + " bits").join(" + ")
+      : fmtP(m.params) + " at " + r.q.b + " bits";
     it.push({
       title: "Model weights",
-      formula: "non-embedding parameters × bits ÷ 8 + embeddings × " + (state.keep16 && r.q.keep16 ? "16" : r.q.b) + " bits ÷ 8",
-      lines: [[t(fmtP(m.params) + " at " + r.q.b + " bits = "), b(gb(r.W)), t(r.W_off ? " (" + gb(r.W_off) + " off the GPU)" : "")]],
+      formula: "each part's parameters × its bits ÷ 8 (the precision published checkpoints keep each part in)",
+      lines: [[t(parts + " = "), b(gb(r.W)), t(r.W_off ? " (" + gb(r.W_off) + " off the GPU)" : "")]],
     });
     it.push({
       title: "KV cache per user",

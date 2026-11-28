@@ -14,7 +14,7 @@ export const TEMPLATES: PlanTemplate[] = [
   {
     id: "half-h100-rag",
     title: "Agentic RAG on half an H100",
-    description: "Qwen3.6-35B-A3B (NVIDIA NVFP4, thinking off) on one MIG 3g.40gb slice for 25 people asking at once, with Qwen3-Embedding-0.6B and the BGE reranker in the same slice.",
+    description: "Qwen3.6-35B-A3B (NVIDIA NVFP4, thinking off) on one MIG 3g.40gb slice for 16 people asking at once, with Qwen3-Embedding-0.6B and the BGE reranker in the same slice.",
     mode: "inf",
     apply: { mig: "3g.40gb" },
   },

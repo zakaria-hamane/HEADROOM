@@ -12,6 +12,10 @@ export interface Model {
   activeParams?: number | null;
   embedParams?: number | null;
   tied?: boolean | null;
+  /** Billions of parameters in the vision / audio encoders and their projectors (included in params). */
+  encoderParams?: number | null;
+  /** Billions of parameters in the multi-token-prediction (MTP / NextN) layers (included in params). */
+  mtpParams?: number | null;
   layers?: number | null;
   hidden?: number | null;
   heads?: number | null;

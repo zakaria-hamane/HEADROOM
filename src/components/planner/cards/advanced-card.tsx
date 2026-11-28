@@ -118,7 +118,7 @@ export function AdvancedCard() {
               CUDA graphs
             </Switch>
             <Switch className="mt-3" checked={state.keep16} onCheckedChange={(v) => set("keep16", v)}>
-              Keep embeddings and LM head in 16-bit
+              Count the layers checkpoints keep at higher precision
             </Switch>
           </div>
           <div className="mt-3">
