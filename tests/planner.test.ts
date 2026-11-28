@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { COMPANION_INDEX } from "@/lib/catalog";
 import { defaultState, PRESETS, presetStack, READ_TPS, type PlannerState } from "@/lib/planner/defaults";
-import { compareInference, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
+import { colibriFewerGpus, compareInference, fitExpertShare, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
 import { currentGpu, currentModel, decodeSetup, encodeSetup, sanitizeState, setPath } from "@/lib/planner/state";
 
 const require = createRequire(import.meta.url);
@@ -100,7 +100,7 @@ describe("planner runs", () => {
     { modelId: "deepseek-v3", gpuId: "b200", wq: "fp8", hw: "cluster", nodes: 2, perNode: 8, tp: 8, pp: 2 },
     { modelId: "qwen3-8b", gpuId: "rtx-4090", wq: "q4_k_m", kvq: "q8_0", users: 4, autoN: false, n: 2 },
     { modelId: "gpt-oss-120b", gpuId: "m4-max", wq: "mxfp4", users: 1, stack: presetStack(PRESETS[4].ids) },
-    { modelId: "llama-3.1-405b", gpuId: "l40s", offload: { on: true, by: "pct", layers: 0, pct: 40, kv: true, target: "ram", exec: "cpu" } },
+    { modelId: "llama-3.1-405b", gpuId: "l40s", offload: { on: true, by: "pct", layers: 0, pct: 40, kv: true, target: "ram", exec: "cpu", experts: false, cacheGB: 32 } },
   ];
 
   it("runInference() sizes memory, GPUs and the stack like the original runInf()", () => {
@@ -158,5 +158,47 @@ describe("templates", () => {
       const fits = s.mode === "ft" ? runFinetune(s).fits : runInference(s).fits;
       expect(fits, t.id).toBe(true);
     }
+  });
+});
+
+describe("colibri toggle (offload card)", () => {
+  // What the switch does: keep the plan's GPUs, move only the experts that don't fit on them.
+  const toggleOn = (s: PlannerState) => {
+    const G = runInference(s).T.G;
+    return { ...s, offload: { ...s.offload, on: true, experts: true, by: "pct" as const, kv: false, pct: fitExpertShare(s, G) } };
+  };
+  const plans: Partial<PlannerState>[] = [
+    {},
+    { modelId: "qwen3.6-35b-a3b", gpuId: "rtx-5080", wq: "q4_k_m", kvq: "fp16", users: 1, stack: [], host: "desktop" },
+    { modelId: "qwen3.6-35b-a3b", gpuId: "rtx-5080", wq: "q4_k_m", kvq: "fp16", users: 1, stack: [], host: "desktop", autoN: false, n: 1 },
+    { modelId: "gpt-oss-120b", gpuId: "rtx-5090", wq: "mxfp4", kvq: "fp16", users: 1, stack: [], host: "desktop" },
+    { modelId: "deepseek-v4-flash", gpuId: "h100-sxm", wq: "fp8", users: 20, stack: [] },
+  ];
+
+  it("keeps the GPU count and never uses more GPU memory", () => {
+    for (const p of plans) {
+      const s = { ...defaultState(), ...p };
+      const before = runInference(s),
+        after = runInference(toggleOn(s));
+      expect(after.T.G, JSON.stringify(p)).toBe(before.T.G);
+      expect(after.used, JSON.stringify(p)).toBeLessThanOrEqual(before.used + 1e-9);
+      // a plan that didn't fit now fits with headroom
+      if (!before.fits) expect(after.ratio).toBeLessThanOrEqual(0.9);
+    }
+  });
+
+  it("offers fewer GPUs only when every user still gets reading speed", () => {
+    for (const p of plans) {
+      const s = toggleOn({ ...defaultState(), ...p });
+      const now = runInference(s);
+      const fewer = colibriFewerGpus(s, now.T.G);
+      if (!fewer) continue;
+      expect(fewer.n).toBeLessThan(now.T.G);
+      expect(fewer.r.fits && fewer.r.ratio <= 0.9).toBe(true);
+      expect(fewer.r.speed).toBeGreaterThanOrEqual(READ_TPS);
+    }
+    // DeepSeek V4 Flash for 20 users: 1 GPU would fit but leave users below reading speed
+    const ds = toggleOn({ ...defaultState(), ...plans[4] });
+    expect(colibriFewerGpus(ds, runInference(ds).T.G)!.n).toBeGreaterThan(1);
   });
 });

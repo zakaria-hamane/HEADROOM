@@ -6,13 +6,13 @@ import { Segmented } from "@/components/ui/segmented";
 import { Select } from "@/components/ui/select";
 import { usePlanner } from "@/components/planner/context";
 import { NumberField } from "@/components/planner/inputs";
-import { autoEngine, ENGINES, KQ, OPTIM, WQ } from "@/lib/engine";
+import { autoEngine, ENGINES, expertTiersOn, KQ, OPTIM, WQ } from "@/lib/engine";
 import type { PlannerState } from "@/lib/planner/defaults";
 
 export function PrecisionCard() {
-  const { state, gpu, set, fid } = usePlanner();
+  const { state, gpu, model, set, fid } = usePlanner();
   const inf = state.mode === "inf";
-  const engineKey = state.engine === "auto" ? autoEngine(state.wq, gpu) : state.engine;
+  const engineKey = state.engine === "auto" ? autoEngine(state.wq, gpu, expertTiersOn(state, model)) : state.engine;
   const engine = ENGINES[engineKey] || ENGINES.vllm;
 
   return (

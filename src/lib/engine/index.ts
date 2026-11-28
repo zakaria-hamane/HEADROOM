@@ -79,7 +79,28 @@ export const ENGINES: Record<string, RuntimeEngine> = {
   exllama: { l: "ExLlamaV3", ovh: [1.0, 0.02], fw: 0.4, graphs: 0.1, comm: 0.3, eta: 0.55, mfu: 0.4, kv: ["fp16", "q8_0", "q4_0"], paged: true },
   mlx: { l: "MLX (Apple)", ovh: [1.5, 0.03], fw: 0.3, graphs: 0, comm: 0, eta: 0.6, mfu: 0.4, kv: ["fp16", "q8_0", "q4_0"], paged: false },
   hf: { l: "HF Transformers", ovh: [5, 0.12], fw: 1.0, graphs: 0, comm: 0.5, eta: 0.3, mfu: 0.35, kv: ["fp16", "fp8", "fp32"], paged: false },
+  // colibri (github.com/JustVugg/colibri): MoE experts tiered over GPU, RAM and NVMe. eta and the cost a layer are its own
+  // fitted CUDA figures (c/model_fit.py: GPU_EFF 0.72, 0.035-0.08 ms a layer); see tests/engine.calibration.test.ts.
+  colibri: { l: "colibri (MoE expert tiers)", ovh: [0.5, 0.05], fw: 0.3, graphs: 0, comm: 0.3, eta: 0.72, mfu: 0.15, kv: ["fp16", "fp32"], paged: false },
 };
+
+/** Share of an NVMe drive's rated read speed that expert reads reach: experts are scattered reads of a few MB, not one
+ *  long file (colibri measured 2-6.4 GB/s on 7 GB/s drives). */
+export const NVME_EXPERT_EFF = 0.4;
+
+/** ms a decode step spends handing one layer's tokens from the GPU to the CPU's experts and back (copies, sync, the
+ *  CPU threads waking). Fitted to colibri's Qwen3.6-35B-A3B on an RTX 3070 with every expert in RAM: 30 tok/s where
+ *  bandwidth alone gives ~60. */
+export const EXPERT_HANDOFF_MS = 0.4;
+
+/** Share of the expert picks a tier holding `share` of the experts answers. With `hot`, the most-used experts sit in the
+ *  faster tier (colibri's learned hot set); routing is skewed, and a square root fits colibri's streamed runs
+ *  (c/model_fit.py). Without it (whole layers moved, llama.cpp --n-cpu-moe) a tier answers exactly its share. */
+export function expertHit(share: number, hot: boolean): number {
+  if (share >= 1) return 1;
+  if (share <= 0) return 0;
+  return hot ? Math.sqrt(share) : share;
+}
 
 export interface Network {
   l: string;
@@ -132,6 +153,10 @@ export interface OffloadSettings {
   kv?: boolean;
   target?: "ram" | "nvme" | string;
   exec?: "cpu" | "pcie" | string;
+  /** MoE expert tiers (colibri): only routed experts leave the GPU, and a token reads only the experts it picks. */
+  experts?: boolean;
+  /** With experts on NVMe: GB of RAM that caches experts between the GPU and the drive. */
+  cacheGB?: number;
 }
 export interface EngineSettings {
   wq?: string;
@@ -483,7 +508,8 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     g = gpu,
     q = WQ[s.wq as string] || WQ.bf16,
     kq = KQ[s.kvq as string] || KQ.fp16;
-  const engKey = s.engine === "auto" ? autoEngine(s.wq, g) : (s.engine as string),
+  const expertTiers = expertTiersOn(s, m);
+  const engKey = s.engine === "auto" ? autoEngine(s.wq, g, expertTiers) : (s.engine as string),
     E = ENGINES[engKey] || ENGINES.vllm;
   const st = nOverride ? Object.assign({}, s, { hw: "single", n: nOverride }) : s;
   const T = topology(st),
@@ -511,7 +537,24 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     L = m.layers;
   const fW = off ? (offS.by === "pct" ? Math.min(1, num(offS.pct, 0) / 100) : Math.min(1, num(offS.layers, 0) / L)) : 0;
   const kvOff = !!(off && offS.kv);
-  const W_off = W * fW,
+  // Expert tiers: fW is the share of the routed experts that leaves the GPU (the dense part stays). In RAM, or on NVMe
+  // behind a RAM cache of cacheGB. hGpu / hRam / hDisk: the share of expert picks each tier answers.
+  const Eall = W * expFrac;
+  const tiers = expertTiers
+    ? (() => {
+        const offE = Eall * fW,
+          ramGiB = offS.target === "nvme" ? Math.min(offE, Math.max(0, num(offS.cacheGB, 32))) : offE,
+          diskGiB = offE - ramGiB;
+        const fG = 1 - fW,
+          fR = Eall > 0 ? ramGiB / Eall : 0,
+          fD = Eall > 0 ? diskGiB / Eall : 0,
+          hot = offS.by === "pct";
+        const hGpu = expertHit(fG, hot),
+          hRam = Math.max(0, expertHit(fG + fR, hot) - hGpu);
+        return { fG, fR, fD, hGpu, hRam, hDisk: Math.max(0, 1 - hGpu - hRam), ramGiB, diskGiB, hot };
+      })()
+    : null;
+  const W_off = tiers ? Eall * fW : W * fW,
     W_gpu = W - W_off;
   const kvMemPerSeq = kvUserGpu * (1 - prefixShare); // private part
   const KV_gpu = kvOff ? 0 : Br * kvMemPerSeq + kvUserGpu * prefixShare;
@@ -546,10 +589,14 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const mfuEff = s.mfu != null && isFinite(s.mfu) ? mfu : mfu * LOWP_MFU[cls];
   const bw = num(g.bwGBs, 500) * 1e9 * eta;
   const swaOn = s.swa !== false;
-  const Wexp_gpu = W_gpu * expFrac,
+  const Wexp_gpu = tiers ? Eall * tiers.fG : W_gpu * expFrac,
     Wdense_gpu = W_gpu - Wexp_gpu;
-  // the input embedding table is only looked up, never read in full
-  const lookupGiB = Math.min(Wdense_gpu, ((lookupParams(m) * 1e9 * embBits(q, s.keep16 !== false)) / 8 / GiB) * (1 - fW));
+  // the input embedding table is only looked up, never read in full (with expert tiers it stays on the GPU)
+  const lookupGiB = Math.min(Wdense_gpu, ((lookupParams(m) * 1e9 * embBits(q, s.keep16 !== false)) / 8 / GiB) * (tiers ? 1 : 1 - fW));
+  // per token, a layer picks `active` of `experts`; a tier holding share f that answers share h of the picks has each of
+  // its experts picked with probability aPick·h/f, so a step of b tokens touches 1 − (1 − aPick·h/f)^b of the tier
+  const aPick = m.moe && m.moe.experts ? Math.min(1, num(m.moe.active, 2) / m.moe.experts) : 1;
+  const cover = (f: number, h: number, b: number) => (f > 0 && h > 0 ? 1 - Math.pow(1 - Math.min(1, (aPick * h) / f), Math.max(1, b)) : 0);
 
   // Agent workflow: each question runs N LLM calls one after another. The first N − 1 agents read their prompt, write
   // oStep tokens (tool calls, hand-offs) and wait toolSec for tools; the last one writes the answer (O tokens).
@@ -573,7 +620,13 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const Fdec = decodeFlops(m, Lavg, swaOn);
   const cpuExec = off && offS.exec !== "pcie" && offBytes > 0;
   const attnShare = 1 - (2 * matmulParams(m) * 1e9) / Fdec;
-  const Fcpu = cpuExec ? Fdec * ((1 - attnShare) * fW + attnShare * (kvOff ? 1 : fW)) : 0;
+  // with expert tiers the CPU runs the experts picked from RAM or NVMe (2 FLOPs per active expert weight), plus attention
+  // when the KV cache is in RAM
+  const Fcpu = !cpuExec
+    ? 0
+    : tiers
+      ? 2 * Ep * aPick * 1e9 * (tiers.hRam + tiers.hDisk) + (kvOff ? attnShare * Fdec : 0)
+      : Fdec * ((1 - attnShare) * fW + attnShare * (kvOff ? 1 : fW));
   const link = linkFor(g, tp, T.perNode, s.net);
   const commFor = (tok: number) => (s.comm !== false && tp > 1 ? 2 * m.layers * allReduce((tok / pp) * m.hidden * 2, tp, link) : 0);
   const pl = T.perNode >= tp * pp ? linkFor(g, 2, T.perNode, s.net) : (s.net && NETS[s.net]) || NETS.ib400;
@@ -601,8 +654,35 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const tOvh = (E.ovh[0] + E.ovh[1] * m.layers * (s.graphs === false && E.graphs ? 3 : 1)) / 1000;
   // offloaded weights are streamed in for every prompt, and offloaded KV written out
   const hostLink = nRep * pcie;
+  const nvmeExpert = num(s.nvme, 7) * NVME_EXPERT_EFF;
   const kvWrite = kvOff ? (kvUserRam * (1 - prefixShare) * GiB) / (hostLink * 1e9) : 0;
-  const wStream = W_off > 0 ? (W_off * GiB) / (Math.min(hostLink, offS.target === "nvme" ? num(s.nvme, 7) : Infinity) * 1e9) : 0;
+  const wStream = tiers
+    ? (tiers.ramGiB * GiB) / (hostLink * 1e9) + (tiers.diskGiB * GiB) / (Math.min(hostLink, nvmeExpert) * 1e9)
+    : W_off > 0
+      ? (W_off * GiB) / (Math.min(hostLink, offS.target === "nvme" ? num(s.nvme, 7) : Infinity) * 1e9)
+      : 0;
+  // Offload time for a step of b tokens. Without expert tiers every offloaded byte is read each step (constant above);
+  // with them only the picked experts are read: from RAM (the CPU runs them, or PCIe brings them) and from NVMe.
+  const offAt = (b: number) => {
+    if (!tiers || offBytes <= 0) return { tOff, tRam, tCpu, tDisk: 0, offBw, offBound, bytesRam: 0, bytesDisk: 0 };
+    const bytesRam = Eall * tiers.fR * cover(tiers.fR, tiers.hRam, b) * GiB + KV_off * GiB,
+      bytesDisk = Eall * tiers.fD * cover(tiers.fD, tiers.hDisk, b) * GiB;
+    if (cpuExec) {
+      const bwR = host.bw * num(s.ramEff, 0.78),
+        tR = bytesRam / (bwR * 1e9),
+        tC = (Math.max(1, b) * Fcpu) / (num(s.cpuTflops, 8) * 1e12),
+        tD = bytesDisk / (nvmeExpert * 1e9);
+      // every layer with experts off the GPU hands its tokens to the CPU and back
+      const moeLayers = Math.max(0, L - num(m.moe && m.moe.denseLayers, 0)),
+        splitLayers = tiers.hRam + tiers.hDisk > 0 ? (tiers.hot ? moeLayers : Math.min(moeLayers, Math.round(fW * L))) : 0,
+        tHand = (splitLayers * EXPERT_HANDOFF_MS) / 1000;
+      const bound = tD > Math.max(tR, tC) ? "nvme" : tR >= tC ? "ram" : "cpu";
+      return { tOff: Math.max(tR, tC) + tD + tHand, tRam: tR, tCpu: tC, tDisk: tD, offBw: bwR, offBound: bound, bytesRam, bytesDisk };
+    }
+    const tR = bytesRam / (hostLink * 1e9),
+      tD = bytesDisk / (Math.min(hostLink, nvmeExpert) * 1e9);
+    return { tOff: tR + tD, tRam: tR, tCpu: 0, tDisk: tD, offBw: hostLink, offBound: tD > tR ? "nvme" : "pcie", bytesRam, bytesDisk };
+  };
 
   // first token of one LLM call, read alone
   const k = Math.max(1, Math.round(users * num(s.burst, 0.05)));
@@ -628,7 +708,8 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
       Bd = 1 + others;
     const touched =
       m.moe && m.moe.experts ? 1 - Math.pow(1 - Math.min(1, num(m.moe.active, 2) / m.moe.experts), Math.max(1, Bd / pp)) : 1;
-    const bytesW = (Wdense_gpu - lookupGiB + Wexp_gpu * touched) * GiB;
+    const bytesW = (Wdense_gpu - lookupGiB + Wexp_gpu * (tiers ? cover(tiers.fG, tiers.hGpu, Bd / pp) : touched)) * GiB;
+    const o = offAt(Bd);
     const bytesKV = kvOff ? 0 : Bd * kvAvg.stored;
     const tMem = (bytesW / tp + bytesKV / (tp * pp)) / bw;
     const promptTok = promptTask > 0 ? (others * promptTask) / Otask : 0;
@@ -641,11 +722,11 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     const tPromptIO = promptTask > 0 ? ((others * N) / Otask) * (wStream + kvWrite) : 0;
     const tGpu = Math.max(tMem, tComp);
     return {
-      touched, bytesW, bytesKV, tMem, tCompDec, tComp, tComm, tP2p, tPromptIO, tGpu, promptTok,
+      touched, bytesW, bytesKV, tMem, tCompDec, tComp, tComm, tP2p, tPromptIO, tGpu, promptTok, o,
       promptShare: decWork + promptWork > 0 ? promptWork / (decWork + promptWork) : 0,
-      tStep: tGpu + tComm + tP2p + tOff + tOvh + tPromptIO,
+      tStep: tGpu + tComm + tP2p + o.tOff + tOvh + tPromptIO,
       // the same step if no new prompts had to be read (the old "decode only" figure)
-      tStepDecode: Math.max(tMem, tCompDec) + commFor(Bd) + p2pFor(Bd) + tOff + tOvh,
+      tStepDecode: Math.max(tMem, tCompDec) + commFor(Bd) + p2pFor(Bd) + o.tOff + tOvh,
     };
   };
   // Every user always has a question in flight (Little's law). Users reading a prompt or waiting for tools are not
@@ -662,6 +743,9 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   }
   const Bd = Br * f; // users writing at once (average, per replica)
   const { touched, bytesW, bytesKV, tMem, tComp, tComm, tP2p, tPromptIO, tGpu, tStep, tStepDecode, promptTok, promptShare } = cur;
+  ({ tOff, tRam, tCpu, offBw, offBound } = cur.o);
+  const tDisk = cur.o.tDisk;
+  const expertTier = tiers ? { ...tiers, bytesRam: cur.o.bytesRam / GiB, bytesDisk: cur.o.bytesDisk / GiB } : null;
   const speed = 1 / tStep;
   const bound =
     tOff > tGpu + tComm ? offBound : tComm + tP2p > tGpu ? "comm" : tComp > tMem ? (promptShare >= 0.5 ? "prompts" : "compute") : "bandwidth";
@@ -686,7 +770,9 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const tokensHr = thr * 3600 * util;
   // server
   const coresRaw = num(s.coresPerGpu, 6) * T.G + num(s.appCores, 8) + (cpuExec ? num(s.offCores, 18) : 0);
-  const ramNeed = num(s.appRam, 11) + Math.max(W + other, offBytes);
+  // experts kept on NVMe never need RAM: only the cache in front of them does
+  const onDisk = tiers ? tiers.diskGiB : 0;
+  const ramNeed = num(s.appRam, 11) + Math.max(W - onDisk + other, offBytes - onDisk);
   const warn: string[] = [];
   if (!T.valid) warn.push("TP × PP (" + T.rep + ") is larger than the number of GPUs (" + T.G + ").");
   if (T.idle) warn.push(T.idle + " GPU(s) left idle: total GPUs is not a multiple of TP × PP.");
@@ -703,6 +789,11 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   if (off && offS.target === "nvme" && kvOff) warn.push("KV cache on NVMe is far too slow for interactive use.");
   if (kv.parts.some((p) => p.rep > 1)) warn.push("More GPUs than KV heads on some layers: their KV cache is copied on several GPUs (counted).");
   if (g.unified) warn.push('Unified memory: part of it is used by the OS and apps; lower "usable memory" if needed.');
+  if (engKey === "colibri" && (q.c === "fp8" || s.wq === "nvfp4"))
+    warn.push("colibri reads GGUF files and its own int4 / int8 containers: convert FP8 / NVFP4 checkpoints first.");
+  if (engKey === "colibri" && !(m.moe && m.moe.experts)) warn.push("colibri is built for MoE models; a dense model gets no expert tiers.");
+  if (engKey === "colibri" && users > 4)
+    warn.push("colibri's speeds are measured with one user. For " + users + " users at once, treat them as optimistic: serving runtimes like vLLM batch many users better.");
   return {
     engine: engKey, E, T, model: m, gpu: g, q, kq, users, seqs, Br, S, O, P, pre,
     W, W_gpu, W_off, fW, Ep, expFrac, touched, kv, kvUserGpu, kvUserRam,
@@ -711,7 +802,7 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     ratio, fits, eta, mfu: mfuEff, cls, tfPer, Fdec, Fcpu, Fpre, bytesW: bytesW / GiB, bytesKV: bytesKV / GiB,
     Lavg, Inew, promptTok, promptShare, tStepDecode, tPromptIO, reqPerSec, cycle, Bd,
     agentSteps: N, oStep, Otask, toolSec, InewStep, promptTask, callTtft1, callTtftK, stepTtft, callsPerSec,
-    tMem, tComp, tOvh, tComm, tP2p, tOff, tRam, tCpu, offBw, tStep, link,
+    tMem, tComp, tOvh, tComm, tP2p, tOff, tRam, tCpu, offBw, tStep, link, tDisk, expertTier,
     speed, thr, bound, cpuExec, k, tPre, wFloor, prefComm, kvWrite, wStream,
     ttft1, ttftK, computeTF, totalTF, share, maxSeqs,
     price, power, costHr, perMTok: tokensHr > 0 ? (costHr / tokensHr) * 1e6 : Infinity, util,
@@ -721,7 +812,13 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
 }
 export type InferenceResult = ReturnType<typeof inference>;
 
-export function autoEngine(wq: string | undefined, g: Gpu | null | undefined): string {
+/** True when the plan tiers a MoE model's experts (the colibri toggle is on and the model has routed experts). */
+export function expertTiersOn(s: { offload?: OffloadSettings | null }, m: { moe?: { experts?: number | null } | null }): boolean {
+  return !!(s.offload && s.offload.on && s.offload.experts && m.moe && m.moe.experts);
+}
+
+export function autoEngine(wq: string | undefined, g: Gpu | null | undefined, expertTiers = false): string {
+  if (expertTiers) return "colibri";
   const q: Partial<WeightFormat> = WQ[wq as string] || {};
   if (g && g.vendor === "Apple") return "mlx";
   if (q.gguf) return "llamacpp";

@@ -129,3 +129,48 @@ describe("model changes behind the calibration", () => {
     expect(slowTools.cycle).toBeGreaterThan(a.cycle);
   });
 });
+
+describe("colibri MoE expert tiers against colibri's measurements (±30%)", () => {
+  // github.com/JustVugg/colibri README: Qwen3.6-35B-A3B on an RTX PRO 4000 Blackwell SFF (432 GB/s), on an RTX 3070
+  // 8 GB with every expert in RAM, and DeepSeek V4 Flash on an RTX 5080 streaming experts from NVMe. The two cards not in
+  // the catalog are catalog entries with their memory and bandwidth.
+  const sff = { ...GPU_INDEX["rtx-pro-4000"], id: "rtx-pro-4000-sff", bwGBs: 432 };
+  const rtx3070 = { ...GPU_INDEX["rtx-3060-12gb"], id: "rtx-3070", memGB: 8, bwGBs: 448, fp16: 40.6 };
+  const col: EngineSettings = { ...base, n: 1, usable: 0.95, engine: "colibri", kvq: "fp16", users: 1 };
+  const tiers = (pct: number, target: "ram" | "nvme", cacheGB = 32) => ({ on: true, experts: true, by: "pct", pct, kv: false, target, exec: "cpu", cacheGB });
+
+  it("every weight on the card: 104.8 tok/s", () => {
+    const r = inference({ ...col, wq: "q4_k_m", seq: 578, out: 128 }, sff, MODEL_INDEX["qwen3.6-35b-a3b"]);
+    within(r.speed, 104.8, 0.3, "colibri CUDA decode");
+  });
+
+  it("dense part on an 8 GB card, every expert in RAM: 30.0 tok/s", () => {
+    const r = inference({ ...col, wq: "q4_0", seq: 1024, out: 256, host: "desktop", offload: tiers(100, "ram") }, rtx3070, MODEL_INDEX["qwen3.6-35b-a3b"]);
+    expect(r.fits).toBe(true);
+    expect(r.expertTier?.hRam).toBeCloseTo(1, 9);
+    within(r.speed, 30.0, 0.3, "colibri hybrid decode");
+    // a token reads only its experts: 8 of 256 per layer, about 3% of the experts in RAM
+    expect(r.expertTier!.bytesRam / r.W_off).toBeLessThan(0.04);
+    // the old offload (every offloaded byte read each token) was ~7x too slow for this
+    const old = inference({ ...col, wq: "q4_0", seq: 1024, out: 256, host: "desktop", offload: { ...tiers(88, "ram"), experts: false } }, rtx3070, MODEL_INDEX["qwen3.6-35b-a3b"]);
+    expect(old.speed).toBeLessThan(r.speed / 5);
+  });
+
+  it("experts streamed from NVMe behind a 24 GB RAM cache: 1.5-1.6 tok/s", () => {
+    const r = inference({ ...col, wq: "q4_0", seq: 2048, out: 256, host: "desktop", nvme: 7, offload: tiers(95, "nvme", 24) }, GPU_INDEX["rtx-5080"], MODEL_INDEX["deepseek-v4-flash"]);
+    expect(r.fits).toBe(true);
+    expect(r.bound).toBe("nvme");
+    within(r.speed, 1.55, 0.3, "colibri NVMe decode");
+  });
+
+  it("the hottest experts answer more than their share; whole layers answer exactly theirs", () => {
+    const q = MODEL_INDEX["qwen3.6-35b-a3b"];
+    const hot = inference({ ...col, wq: "q4_0", seq: 1024, out: 256, host: "desktop", offload: tiers(75, "ram") }, rtx3070, q);
+    expect(hot.expertTier!.hGpu).toBeCloseTo(Math.sqrt(0.25), 9);
+    const even = inference({ ...col, wq: "q4_0", seq: 1024, out: 256, host: "desktop", offload: { ...tiers(0, "ram"), by: "layers", layers: 30 } }, rtx3070, q);
+    expect(even.expertTier!.hGpu).toBeCloseTo(0.25, 9);
+    // same experts moved: the hot set sends fewer picks to RAM, but every layer then hands work to the CPU
+    expect(hot.W_off).toBeCloseTo(even.W_off, 9);
+    expect(hot.expertTier!.bytesRam).toBeLessThan(even.expertTier!.bytesRam);
+  });
+});

@@ -1,6 +1,7 @@
 import {
   autoEngine,
   ENGINES,
+  expertTiersOn,
   finetune,
   HOSTS,
   inference,
@@ -22,7 +23,7 @@ import {
 } from "@/lib/engine";
 import { COMPANION_INDEX, GPUS } from "@/lib/catalog";
 import type { PlanSummary } from "@/db/schema";
-import { GPU_COUNTS, USERS_STEPS, type PlannerState } from "./defaults";
+import { GPU_COUNTS, READ_TPS, USERS_STEPS, type PlannerState } from "./defaults";
 import { currentGpu, currentModel } from "./state";
 
 /** A plan on MIG slices: `slices` model copies on `profile`, the RAG & agent models on their own slice, `gpus` physical GPUs. */
@@ -41,7 +42,44 @@ export type FtRun = FinetuneResult & { fitN: number | null };
 export type PlannerResults = { mode: "inf"; inf: InfRun; ft: null } | { mode: "ft"; inf: null; ft: FtRun };
 
 export function runtimeFor(state: PlannerState, gpu: Gpu) {
-  return ENGINES[state.engine === "auto" ? autoEngine(state.wq, gpu) : state.engine] || ENGINES.vllm;
+  return ENGINES[state.engine === "auto" ? autoEngine(state.wq, gpu, expertTiersOn(state, currentModel(state))) : state.engine] || ENGINES.vllm;
+}
+
+/** The smallest share of routed experts (%) to keep off the GPU with colibri-style expert tiers so the plan sits at
+ *  90% of usable memory or less on `gpus` GPUs (out of the "Tight" band); else the smallest share that fits at all;
+ *  100 if nothing fits. Memory only falls as the share grows, so a binary search is enough. */
+export function fitExpertShare(state: PlannerState, gpus: number): number {
+  const ratioAt = (pct: number) => {
+    const r = runInference({ ...state, autoN: false, n: gpus, offload: { ...state.offload, on: true, experts: true, by: "pct", kv: false, pct } });
+    return r.fits ? r.ratio : Infinity;
+  };
+  const smallest = (ok: (pct: number) => boolean) => {
+    if (ok(0)) return 0;
+    if (!ok(100)) return null;
+    let lo = 0,
+      hi = 100;
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (ok(mid)) hi = mid;
+      else lo = mid;
+    }
+    return hi;
+  };
+  return smallest((p) => ratioAt(p) <= 0.9) ?? smallest((p) => ratioAt(p) <= 1) ?? 100;
+}
+
+/** With colibri-style expert tiers: the fewest GPUs below `current` (1, 2, 4, 8) the plan runs on with memory at 90%
+ *  or less, every user at reading speed or better and the LLM under 100% busy, and the expert share that takes.
+ *  null when no smaller count does it. Single server only. */
+export function colibriFewerGpus(state: PlannerState, current: number): { n: number; pct: number; r: InfRun } | null {
+  if (state.hw !== "single") return null;
+  for (const n of GPU_COUNTS) {
+    if (n >= current) break;
+    const pct = fitExpertShare(state, n);
+    const r = runInference({ ...state, autoN: false, n, offload: { ...state.offload, on: true, experts: true, by: "pct", kv: false, pct } });
+    if (r.fits && r.ratio <= 0.9 && r.speed >= READ_TPS && r.llmLoad < 1) return { n, pct, r };
+  }
+  return null;
 }
 
 function stackCtx(state: PlannerState, gpu: Gpu, G?: number): StackContext {

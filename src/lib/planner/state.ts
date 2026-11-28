@@ -99,6 +99,9 @@ export function sanitizeState(input: unknown): PlannerState {
   s.offload.by = oneOf(s.offload.by, ["layers", "pct"], "layers");
   s.offload.target = oneOf(s.offload.target, ["ram", "nvme"], "ram");
   s.offload.exec = oneOf(s.offload.exec, ["cpu", "pcie"], "cpu");
+  s.offload.experts = s.offload.experts === true;
+  const cacheGB = Number(s.offload.cacheGB);
+  s.offload.cacheGB = Number.isFinite(cacheGB) ? Math.min(4096, Math.max(0, cacheGB)) : DEFAULT_STATE.offload.cacheGB;
   s.users = Math.min(100000, Math.max(1, Math.round(s.users) || 1));
   s.seq = Math.min(4194304, Math.max(64, Math.round(s.seq) || 8192));
   s.agentSteps = Math.min(50, Math.max(1, Math.round(s.agentSteps) || 1));

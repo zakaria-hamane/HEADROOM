@@ -17,6 +17,10 @@ export interface OffloadState {
   kv: boolean;
   target: "ram" | "nvme";
   exec: "cpu" | "pcie";
+  /** colibri-style expert tiers for MoE models: only routed experts leave the GPU, the hottest stay on it. */
+  experts: boolean;
+  /** With experts on NVMe: GB of RAM caching experts in front of the drive. */
+  cacheGB: number;
 }
 
 /** Version of the saved state format. 1 (no field): saved before compute precision had "auto", when "fp16" was the default. */
@@ -186,7 +190,7 @@ export const DEFAULT_STATE: PlannerState = {
   agentSteps: 1,
   stepOut: 256,
   toolMs: 500,
-  offload: { on: false, by: "layers", layers: 0, pct: 0, kv: true, target: "ram", exec: "cpu" },
+  offload: { on: false, by: "layers", layers: 0, pct: 0, kv: true, target: "ram", exec: "cpu", experts: false, cacheGB: 32 },
   host: "dual24",
   usable: 0.85,
   eta: null,

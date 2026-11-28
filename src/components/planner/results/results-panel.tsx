@@ -201,6 +201,8 @@ function boundText(r: InfRun): React.ReactNode {
   if (promptTime > 0.0005) parts.push(`${ms(promptTime)} for reading new prompts`);
   if (r.tComm + r.tP2p > 0.0005 && r.bound !== "comm") parts.push(`${ms(r.tComm + r.tP2p)} for GPU-to-GPU traffic over ${r.link.kind}`);
   const traffic = parts.length ? `, including ${parts.join(" and ")}` : "";
+  // with colibri expert tiers only the picked experts cross from RAM / NVMe, not everything offloaded
+  const t = r.expertTier;
   const why: Record<string, React.ReactNode> = {
     prompts: (
       <>
@@ -211,7 +213,8 @@ function boundText(r: InfRun): React.ReactNode {
     ),
     bandwidth: (
       <>
-        Limit: <b className="text-fg">GPU memory bandwidth</b>: every step reads {gb(r.bytesW)} of weights{r.model.moe ? ` (${pc(r.touched)} of experts touched)` : ""} and {gb(r.bytesKV)} of KV cache.
+        Limit: <b className="text-fg">GPU memory bandwidth</b>: every step reads {gb(r.bytesW)} of weights
+        {t ? ` (the GPU holds ${pc(t.fG)} of the experts)` : r.model.moe ? ` (${pc(r.touched)} of experts touched)` : ""} and {gb(r.bytesKV)} of KV cache.
       </>
     ),
     compute: (
@@ -222,7 +225,8 @@ function boundText(r: InfRun): React.ReactNode {
     ),
     ram: (
       <>
-        Limit: <b className="text-fg">system RAM bandwidth</b>: {gb(r.offBytes)} read from RAM per token.
+        Limit: <b className="text-fg">system RAM bandwidth</b>:{" "}
+        {t ? `${gb(t.bytesRam)} of experts read from RAM per step (they answer ${pc(t.hRam)} of the expert picks).` : `${gb(r.offBytes)} read from RAM per token.`}
       </>
     ),
     cpu: (
@@ -232,12 +236,13 @@ function boundText(r: InfRun): React.ReactNode {
     ),
     pcie: (
       <>
-        Limit: <b className="text-fg">PCIe</b>: {gb(r.offBytes)} copied to the GPU per token.
+        Limit: <b className="text-fg">PCIe</b>: {gb(t ? t.bytesRam + t.bytesDisk : r.offBytes)} copied to the GPU per {t ? "step" : "token"}.
       </>
     ),
     nvme: (
       <>
-        Limit: <b className="text-fg">NVMe reads</b>.
+        Limit: <b className="text-fg">NVMe reads</b>
+        {t ? `: ${gb(t.bytesDisk)} of experts read from the drive per step (they answer ${pc(t.hDisk)} of the expert picks).` : "."}
       </>
     ),
     comm: (
@@ -294,7 +299,16 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
     ST = r.st;
   const pills = [
     { text: r.kvOff ? `LLM ${gb(r.shared)} on GPU · KV cache in RAM` : `LLM ${gb(r.shared)} shared + ${gb(r.kvUserGpu * (1 - r.pre / r.S))} per user` },
-    ...(r.offBytes > 0 ? [{ text: `Offloaded to ${state.offload.target === "nvme" ? "NVMe" : "RAM"}: ${gb(r.offBytes)}`, warm: true }] : []),
+    ...(r.offBytes > 0
+      ? [
+          {
+            text: r.expertTier
+              ? `Experts off the GPU: ${gb(r.expertTier.ramGiB)} in RAM${r.expertTier.diskGiB > 0.005 ? ` + ${gb(r.expertTier.diskGiB)} on NVMe` : ""}`
+              : `Offloaded to ${state.offload.target === "nvme" ? "NVMe" : "RAM"}: ${gb(r.offBytes)}`,
+            warm: true,
+          },
+        ]
+      : []),
     ...(r.mig
       ? [
           {

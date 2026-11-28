@@ -6,6 +6,8 @@
  *  1. The catalog's `embedParams` already holds input table + LM head for untied models; the original doubled it again.
  *     The original is given half the value for untied models, which is the same correct total.
  *  2. INT4 AWQ / GPTQ is 4.156 bits per weight (group 128 with scale and zero), not 4.25.
+ *  3. The colibri runtime and its MoE expert tiers (offload.experts) are new: the random settings leave them out, and
+ *     the runtime table is compared without it. They are checked against colibri's measurements in the calibration tests.
  * Memory, GPU counts, fine-tuning and the RAG stack must then match exactly. Speeds, first-word times and costs changed
  * on purpose (prompt reading, compute precision, all-reduce latency) and are checked against published measurements in
  * tests/engine.calibration.test.ts instead.
@@ -53,7 +55,7 @@ function settingsFactory(seed: number) {
   return (): EngineSettings => ({
     wq: pick(Object.keys(engine.WQ)),
     kvq: pick(Object.keys(engine.KQ)),
-    engine: pick(["auto", ...Object.keys(engine.ENGINES)]),
+    engine: pick(["auto", ...Object.keys(original.ENGINES)]), // intended difference 3
     hw: r() < 0.7 ? "single" : "cluster",
     n: pick([1, 2, 3, 4, 8, 16]),
     nodes: pick([1, 2, 3, 4]),
@@ -224,7 +226,9 @@ describe("engine parity with the original planner", () => {
 
   it("exports the same lookup tables", () => {
     for (const key of ["WQ", "KQ", "ENGINES", "NETS", "HOSTS", "OPTIM", "PCIE", "STD_RAM", "TASKS", "CPREC", "CDEF", "GiB"] as const) {
-      expectSame((engine as Record<string, unknown>)[key], original[key], key);
+      const mine = (engine as Record<string, unknown>)[key];
+      // intended difference 3: the colibri runtime is new
+      expectSame(key === "ENGINES" ? Object.fromEntries(Object.entries(engine.ENGINES).filter(([k]) => k !== "colibri")) : mine, original[key], key);
     }
   });
 });

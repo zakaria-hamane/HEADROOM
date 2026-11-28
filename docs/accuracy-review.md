@@ -236,6 +236,20 @@ The main argument holds: size the whole stack, because the prompt, not retrieval
 | "BGE-M3 indexes ~570 chunks/s, embeds a question in 3 ms" | Indexing is about 2× faster, a single query slower | about 1,100 chunks/s, about 5 ms |
 | "Granite-Docling ≈ 19,800 pages/hour" on H100 | Probably too high at 8 in flight | — |
 
+## MoE expert tiers (colibri)
+
+The colibri toggle in the Offloading card models [colibri](https://github.com/JustVugg/colibri) and llama.cpp's `--n-cpu-moe`. The dense part of a MoE model stays on the GPU, and the routed experts are split between GPU, RAM and NVMe. A token reads only the experts it picks. A tier holding a share f of the experts answers √f of the picks when the hottest experts stay on the GPU (colibri's own fit in `c/model_fit.py`), or exactly f when whole layers move. Before this, offloading read every offloaded byte on every token, which was about 7× too slow for MoE models.
+
+| Setup (colibri README) | Measured | Engine | Error |
+|---|---|---|---|
+| Qwen3.6-35B-A3B Q4_K_M, all on an RTX PRO 4000 SFF (432 GB/s), decode | 104.8 tok/s | 90.3 tok/s | −14% |
+| Same, 450-token prompt | 3,491 tok/s | 4,087 tok/s | +17% |
+| Qwen3.6-35B-A3B int4, RTX 3070 8 GB, every expert in RAM | 30.0 tok/s | 31.3 tok/s | +4% (fitted) |
+| Same with the old offload model (88% of weights) | 30.0 tok/s | 4.1 tok/s | −86% |
+| DeepSeek V4 Flash int4, RTX 5080, 24 GB RAM cache, experts from NVMe | 1.5–1.6 tok/s | 1.35 tok/s | −13% |
+
+The RTX 3070 row sets one constant: 0.4 ms per layer for handing tokens from the GPU to the CPU's experts and back (`EXPERT_HANDOFF_MS`). Without it the engine gave about 60 tok/s. The NVMe row isn't fitted. Expert reads use 40% of the drive's rated speed (`NVME_EXPERT_EFF`), in line with the 2–6.4 GB/s colibri measures on 7 GB/s drives. The SFF card's compute isn't published, so the prompt row is a rough check. All of these are in `tests/engine.calibration.test.ts`.
+
 ## Method and caveats
 
 - Four research passes covered:
