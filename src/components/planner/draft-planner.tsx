@@ -15,9 +15,11 @@ function intentOf(params: URLSearchParams): string {
   return INTENT_KEYS.map((k) => (params.has(k) ? `${k}=${params.get(k)}` : "")).filter(Boolean).join("&");
 }
 
-/** Starting point: ?template=, ?code= (setup code), the browser draft, or defaults (?new=1 skips the draft); then ?model=, ?gpu=, ?mode=. */
-function initialFrom(params: URLSearchParams): { state: PlannerState; title?: string; openSave: boolean } {
+/** Starting point: ?template=, ?code= (setup code), the browser draft, or defaults (?new=1 skips the draft); then ?model=, ?gpu=, ?mode=.
+ *  resumed: the plan is the browser's draft as it was left. */
+function initialFrom(params: URLSearchParams): { state: PlannerState; title?: string; openSave: boolean; resumed: boolean } {
   let state: PlannerState | null = null;
+  let resumed = false;
   let title: string | undefined;
   const template = params.get("template");
   if (template) {
@@ -32,7 +34,10 @@ function initialFrom(params: URLSearchParams): { state: PlannerState; title?: st
       state = null;
     }
   }
-  if (!state && params.get("new") !== "1") state = loadDraft();
+  if (!state && params.get("new") !== "1") {
+    state = loadDraft();
+    resumed = !!state;
+  }
   if (!state) state = defaultState();
   const model = params.get("model"),
     gpu = params.get("gpu"),
@@ -40,7 +45,8 @@ function initialFrom(params: URLSearchParams): { state: PlannerState; title?: st
   if (model && MODEL_INDEX[model]) state = { ...state, modelId: model };
   if (gpu && GPU_INDEX[gpu]) state = { ...state, gpuId: gpu };
   if (mode === "ft" || mode === "inf") state = { ...state, mode };
-  return { state, title, openSave: params.get("save") === "1" };
+  if (model || gpu || mode) resumed = false; // a link that changes the plan: not the draft as it was left
+  return { state, title, openSave: params.get("save") === "1", resumed };
 }
 
 function DraftPlannerInner() {
@@ -59,7 +65,7 @@ function DraftPlannerInner() {
     if (window.location.search) window.history.replaceState(null, "", "/planner");
   }, [intent]);
 
-  return <Workspace key={init.version} kind="draft" initialState={init.state} title={init.title} openSave={init.openSave} />;
+  return <Workspace key={init.version} kind="draft" initialState={init.state} title={init.title} openSave={init.openSave} resumed={init.resumed} />;
 }
 
 /** /planner: an unsaved plan. Keyed by bfcacheId so a fresh visit starts fresh, while Back restores the page as it was. */

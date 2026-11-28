@@ -62,7 +62,7 @@ export interface SharedPlanMeta {
   updatedAt: string;
 }
 export type WorkspaceProps =
-  | { kind: "draft"; initialState: PlannerState; openSave?: boolean; title?: string }
+  | { kind: "draft"; initialState: PlannerState; openSave?: boolean; title?: string; resumed?: boolean }
   | { kind: "owned"; initialState: PlannerState; plan: SavedPlanMeta }
   | { kind: "shared"; initialState: PlannerState; plan: SharedPlanMeta };
 
@@ -75,6 +75,17 @@ export function Workspace(props: WorkspaceProps) {
       <Shell {...props} />
     </PlannerProvider>
   );
+}
+
+/** Same plan, whatever the key order (drafts come back through sanitizeState). */
+function sameState(a: PlannerState, b: PlannerState): boolean {
+  const canon = (x: unknown): unknown =>
+    Array.isArray(x)
+      ? x.map(canon)
+      : x && typeof x === "object"
+        ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, canon((x as Record<string, unknown>)[k])]))
+        : x;
+  return JSON.stringify(canon(a)) === JSON.stringify(canon(b));
 }
 
 function useNow(intervalMs: number) {
@@ -247,10 +258,25 @@ function Shell(props: WorkspaceProps) {
     return true;
   };
 
+  // a draft reopened from this browser, unlike the default plan: offer the default next to the status
+  const [offerDefault, setOfferDefault] = React.useState(
+    () => props.kind === "draft" && !!props.resumed && !sameState(props.initialState, defaultState()),
+  );
+
   const resetToDefaults = () => {
-    const previous = state;
+    const previous = state,
+      offered = offerDefault;
     replace(defaultState());
-    toast("Reset to the default setup", { action: { label: "Undo", onClick: () => replace(previous) } });
+    setOfferDefault(false);
+    toast("Reset to the default setup", {
+      action: {
+        label: "Undo",
+        onClick: () => {
+          replace(previous);
+          setOfferDefault(offered);
+        },
+      },
+    });
   };
 
   const status = (() => {
@@ -279,7 +305,19 @@ function Shell(props: WorkspaceProps) {
           Shared by <b className="text-fg">{props.plan.ownerName}</b> · updated {formatDate(props.plan.updatedAt)}
         </span>
       );
-    return <span>{session ? "Draft · not saved yet" : "Draft · kept in this browser"}</span>;
+    return (
+      <>
+        <span>{session ? "Draft · not saved yet" : "Draft · kept in this browser"}</span>
+        {offerDefault ? (
+          <>
+            <span aria-hidden>·</span>
+            <button type="button" className="inline-flex items-center gap-1 font-semibold text-blue hover:underline" onClick={resetToDefaults}>
+              <RotateCcw className="size-3" /> Start from the default plan
+            </button>
+          </>
+        ) : null}
+      </>
+    );
   })();
 
   const planName = meta?.name ?? (props.kind === "shared" ? props.plan.name : defaultPlanName(state));
