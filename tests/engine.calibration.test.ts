@@ -3,7 +3,7 @@
  * Tolerances are what a planning estimate can promise: weights ±2%, first word ±20%, time per token ±30%.
  */
 import { describe, expect, it } from "vitest";
-import { allReduceLatency, computeClass, GiB, inference, type EngineSettings } from "@/lib/engine";
+import { allReduceLatency, computeClass, GiB, inference, normModel, weightsGiB, WQ, type EngineSettings } from "@/lib/engine";
 import { GPU_INDEX, MODEL_INDEX } from "@/lib/catalog";
 
 const base: EngineSettings = { hw: "single", usable: 0.9, batch: 1, prefix: 0, burst: 0, chunk: 2048, prec: "auto", util: 1, overheadMs: 0 };
@@ -24,6 +24,52 @@ describe("weights match real checkpoints and vLLM logs (±2%)", () => {
   ];
   for (const [label, model, wq, gib] of cases)
     it(`${model} ${wq}: ${label}`, () => within(run(model, "h200-sxm", 1, { wq, users: 1, seq: 2048, out: 512 }).W, gib, 0.02, label));
+});
+
+describe("quantized MoE and hybrid models match their published checkpoints (sum of the .safetensors files)", () => {
+  // Published builds keep the vision encoder and the MTP layer in BF16, and some keep attention or more at higher
+  // precision (WQ[].mixed). Layouts read from each checkpoint's tensor headers: docs/accuracy-review.md.
+  const cases: [string, string, string, number, number][] = [
+    // routed and shared experts + LM head NVFP4, attention and linear attention FP8, embeddings / vision / MTP BF16
+    ["nvidia/Qwen3.6-35B-A3B-NVFP4", "qwen3.6-35b-a3b", "nvfp4", 23424338320, 0.02],
+    ["nvidia/Qwen3.8-27B-NVFP4", "qwen3.8-27b", "nvfp4", 21921697280, 0.02],
+    // routed experts only; group-32 INT4 (4.63 bits) where the planner counts group 128 (4.16), hence ±4%
+    ["cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit", "qwen3.6-35b-a3b", "awq", 24969808408, 0.04],
+    ["palmfuture/Qwen3.6-35B-A3B-GPTQ-Int4", "qwen3.6-35b-a3b", "awq", 24420021632, 0.02],
+    ["cyankiwi/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit", "qwen3-next-80b-a3b", "awq", 49231450912, 0.04],
+    // dense hybrid: every linear layer INT4, vision encoder and MTP BF16
+    ["RedHatAI/Qwen3.8-27B-INT4", "qwen3.8-27b", "awq", 19452788048, 0.02],
+    // MXFP4 experts, BF16 attention
+    ["openai/gpt-oss-20b", "gpt-oss-20b", "mxfp4", 13761316904, 0.02],
+    ["openai/gpt-oss-120b", "gpt-oss-120b", "mxfp4", 65248893184, 0.02],
+    // MLA attention BF16, the MTP layer BF16
+    ["nvidia/DeepSeek-V3-0324-NVFP4", "deepseek-v3", "nvfp4", 423626487880, 0.02],
+    // FP8: only the vision encoder stays BF16
+    ["Qwen/Qwen3.6-35B-A3B-FP8", "qwen3.6-35b-a3b", "fp8", 37463662160, 0.02],
+    ["Qwen/Qwen3.8-27B-FP8", "qwen3.8-27b", "fp8", 30866866928, 0.02],
+    // MoE with ordinary attention: every linear layer in the format, as before
+    ["nvidia/Qwen3-30B-A3B-NVFP4", "qwen3-30b-a3b", "nvfp4", 18096329088, 0.02],
+    ["QuantTrio/Qwen3-235B-A22B-Instruct-2507-AWQ", "qwen3-235b-a22b", "awq", 124068749176, 0.02],
+  ];
+  for (const [label, model, wq, bytes, tol] of cases)
+    it(`${model} ${wq}: ${label} (${(bytes / 1e9).toFixed(2)} GB)`, () =>
+      within(run(model, "b200", 8, { wq, users: 1, seq: 2048, out: 512 }).W, bytes / GiB, tol, label));
+
+  it("the switch off counts every weight in the format, as before", () => {
+    const m = normModel(MODEL_INDEX["qwen3.6-35b-a3b"]);
+    expect(weightsGiB(m, WQ.nvfp4, false)).toBeCloseTo((m.params * 4.5 * 1e9) / 8 / GiB, 9);
+  });
+
+  it("the routed experts keep their own bytes: what expert tiers move", () => {
+    const r = run("qwen3.6-35b-a3b", "h100-sxm", 1, { wq: "nvfp4", users: 1, seq: 2048, out: 512 });
+    const experts = (40 * 256 * 3 * 2048 * 512 * 4.5) / 8 / GiB; // 18.12 GB in nvidia's file
+    expect(r.W * (r.Ep / r.model.params)).toBeGreaterThan(experts * 1.1); // their share of the parameters would say more
+    const tiers = run("qwen3.6-35b-a3b", "h100-sxm", 1, {
+      wq: "nvfp4", users: 1, seq: 2048, out: 512, engine: "colibri",
+      offload: { on: true, experts: true, by: "pct", pct: 100, kv: false, target: "ram", exec: "cpu" },
+    });
+    expect(tiers.W_off).toBeCloseTo(experts, 6);
+  });
 });
 
 describe("time per output token (±30%)", () => {

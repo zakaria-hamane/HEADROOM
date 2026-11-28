@@ -13,13 +13,15 @@ The default plan, as Headroom computes it:
 
 | Setting | Value |
 |---|---|
-| Users | 25 asking at once |
+| Users | 16 asking at once |
 | Context | 8K tokens per conversation |
-| Memory | 86% of the slice (29.3 of 34.0 GB usable) |
-| Speed | 56 tok/s per user |
+| Memory | 87% of the slice (29.6 of 34.0 GB usable) |
+| Speed | 76 tok/s per user |
 | Question to first word | 0.36 s, retrieval included |
-| LLM load | 16% busy |
-| Cost | $0.69 per 1M tokens ($2.03/h: half an H100) |
+| LLM load | 12% busy |
+| Cost | $0.80 per 1M tokens ($2.03/h: half an H100) |
+
+The default was 25 users until Headroom counted NVIDIA's real file (21.8 GB, not 20.2 GB). That took 25 users to 91% of the slice, past the planner's 90% limit for a default plan, so the default is now 16.
 
 The previous default was 2× L40S for 50 users. It is still the "Team assistant on 2× L40S" template.
 
@@ -36,7 +38,7 @@ The new Hardware option **"RAG & agent models: in the LLM's slice"** is what mak
   - It is the most downloaded 4-bit build (3.5M).
   - H100 has no FP4 tensor cores, so vLLM runs the 4-bit experts with Marlin kernels (16-bit compute) and its attention layers in FP8.
   - Headroom now picks vLLM, not TensorRT-LLM, for NVFP4 on GPUs without FP4.
-- **Tiny KV cache.** 30 of its 40 layers are linear attention, so 25 users at 8K take only 3.5 GB.
+- **Tiny KV cache.** 30 of its 40 layers are linear attention, so 16 users at 8K take only 2.2 GB (25 users: 3.5 GB).
 
 **Shortlist on the default plan.** Each row is the same plan (half an H100, RAG models inside, 25 users, 8K context) with only the LLM changed:
 
@@ -62,9 +64,9 @@ The new Hardware option **"RAG & agent models: in the LLM's slice"** is what mak
 
 **Watch:**
 - **Thinking off costs agent accuracy.** On AA's τ³-Banking, Qwen3.6-35B-A3B falls from 9.3 to 5.4 with thinking off. For agents that must follow long policies, allow `enable_thinking` or `reasoning_effort` per request, and measure the first word in that mode.
-- **The real file is larger than Headroom counts.** Headroom counts the NVFP4 weights at 20.2 GB. NVIDIA's file is 23.4 GB (21.8 GiB), because it keeps attention in FP8 and the vision encoder in BF16.
-  - With the real file the slice sits at about 91% of the planner's 85% budget.
-  - Drop to 16 users for more headroom (87% with the real file).
+- **The real file is larger than Headroom counted.** Headroom counted the NVFP4 weights at 20.2 GB. NVIDIA's file is 23.4 GB (21.8 GiB), because it keeps attention in FP8 and the vision encoder and MTP layer in BF16.
+  - Fixed on 28 Nov 2026: Headroom now counts 21.8 GB (docs/accuracy-review.md, "Quantized MoE and hybrid checkpoints"). The shortlist table above still shows the old count, at 25 users.
+  - With the real file, 25 users fill about 91% of the planner's 85% budget, so the default is now 16 users (87%).
 - **Prefix caching** for the linear-attention layers is still experimental in vLLM.
 
 ## The RAG models

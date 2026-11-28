@@ -11,24 +11,53 @@ export const GiB = 1073741824;
 
 // ---------- precision tables
 export type ComputeClass = "fp16" | "fp8" | "int8" | "fp4";
-/** b = bits per weight (incl. scales); keep16 = embeddings / LM head usually stay 16-bit in this format; c = compute class */
+/** b = bits per weight (incl. scales); c = compute class. What published builds in this format keep in 16-bit:
+ *  keep16 = embeddings and LM head; enc16 = the vision encoder; mtp16 = the MTP layer (4-bit builds; FP8 builds
+ *  quantize it). mixed = layouts that keep more of some models at higher precision (the first that applies wins). */
 export interface WeightFormat {
   l: string;
   b: number;
   c: ComputeClass;
   keep16?: boolean;
+  enc16?: boolean;
+  mtp16?: boolean;
+  mixed?: MixedLayout[];
   gguf?: boolean;
+}
+
+/** How published 4-bit builds of some models split precision. on: which models (MoE = routed experts; hybrid = linear-
+ *  attention layers; mla = multi-head latent attention). quant: what takes the format, the routed experts only or every
+ *  feed-forward weight (routed and shared experts, dense FFN layers). rest: bits for the rest of the decoder (attention,
+ *  linear attention, routers). head: the LM head takes the format too. Measured layouts: docs/accuracy-review.md. */
+export interface MixedLayout {
+  on: "moe" | "hybrid" | "hybridMoe" | "mla";
+  quant: "experts" | "ffn";
+  rest: number;
+  head?: boolean;
 }
 
 export const WQ: Record<string, WeightFormat> = {
   fp32: { l: "FP32", b: 32, c: "fp16" },
   bf16: { l: "BF16 / FP16", b: 16, c: "fp16" },
-  fp8: { l: "FP8 (W8A8)", b: 8, c: "fp8", keep16: true },
-  int8: { l: "INT8 (W8A8 / W8A16)", b: 8, c: "int8", keep16: true },
-  // group 128: 4 bits + 16-bit scale and 4-bit zero per 128 weights (hugging-quants Llama 3.1 8B AWQ checkpoint matches exactly)
-  awq: { l: "INT4 AWQ / GPTQ", b: 4.156, c: "fp16", keep16: true },
-  nvfp4: { l: "NVFP4", b: 4.5, c: "fp4", keep16: true },
-  mxfp4: { l: "MXFP4", b: 4.25, c: "fp4", keep16: true },
+  fp8: { l: "FP8 (W8A8)", b: 8, c: "fp8", keep16: true, enc16: true },
+  int8: { l: "INT8 (W8A8 / W8A16)", b: 8, c: "int8", keep16: true, enc16: true },
+  // group 128: 4 bits + 16-bit scale and 4-bit zero per 128 weights (hugging-quants Llama 3.1 8B AWQ checkpoint matches exactly).
+  // AWQ / GPTQ builds of hybrid MoE models (Qwen3.5 / 3.6, Qwen3-Next) quantize only the routed experts.
+  awq: {
+    l: "INT4 AWQ / GPTQ", b: 4.156, c: "fp16", keep16: true, enc16: true, mtp16: true,
+    mixed: [{ on: "hybridMoe", quant: "experts", rest: 16 }],
+  },
+  // NVIDIA's builds: hybrid models keep attention and linear attention in FP8 with the LM head in NVFP4 (quant_algo
+  // MIXED_PRECISION: Qwen3.6, Qwen3.8, Nemotron 3.5); MLA models keep attention in BF16 (DeepSeek V3, Kimi K2)
+  nvfp4: {
+    l: "NVFP4", b: 4.5, c: "fp4", keep16: true, enc16: true, mtp16: true,
+    mixed: [{ on: "hybrid", quant: "ffn", rest: 8, head: true }, { on: "mla", quant: "ffn", rest: 16 }],
+  },
+  // MXFP4 checkpoints (gpt-oss, Kimi K3) are released with only the routed experts in MXFP4
+  mxfp4: {
+    l: "MXFP4", b: 4.25, c: "fp4", keep16: true, enc16: true, mtp16: true,
+    mixed: [{ on: "moe", quant: "experts", rest: 16 }],
+  },
   q8_0: { l: "GGUF Q8_0", b: 8.5, c: "fp16", gguf: true },
   q6_k: { l: "GGUF Q6_K", b: 6.56, c: "fp16", gguf: true },
   q5_k_m: { l: "GGUF Q5_K_M", b: 5.69, c: "fp16", gguf: true },
@@ -246,7 +275,10 @@ export function roundUp(x: number, list: number[]): number {
   return Math.ceil(x / l) * l;
 }
 
-export type NormModel = Omit<Model, "layers" | "hidden" | "heads" | "kvHeads" | "headDim" | "ffn" | "vocab" | "activeParams" | "maxCtx" | "embedParams" | "tied"> & {
+export type NormModel = Omit<
+  Model,
+  "layers" | "hidden" | "heads" | "kvHeads" | "headDim" | "ffn" | "vocab" | "activeParams" | "maxCtx" | "embedParams" | "tied" | "encoderParams" | "mtpParams"
+> & {
   layers: number;
   hidden: number;
   heads: number;
@@ -259,6 +291,8 @@ export type NormModel = Omit<Model, "layers" | "hidden" | "heads" | "kvHeads" | 
   maxCtx: number;
   embedParams: number;
   tied: boolean;
+  encoderParams: number;
+  mtpParams: number;
   linearN: number;
   linearStateMB: number;
   linearKind?: string;
@@ -279,6 +313,8 @@ export function normModel(m: Model): NormModel {
   o.tied = !!o.tied;
   // Total embedding parameters: input table + LM head (one shared matrix when tied), as the catalog stores them.
   o.embedParams = num(o.embedParams, (o.vocab * o.hidden * (o.tied ? 1 : 2)) / 1e9);
+  o.encoderParams = num(o.encoderParams, 0);
+  o.mtpParams = num(o.mtpParams, 0);
   const ll = o.linearLayers;
   if (ll && typeof ll === "object") {
     o.linearN = num(ll.layers, 0);
@@ -299,10 +335,77 @@ export function expertParams(m: NormModel): number {
   return Math.min(m.params * 0.985, (moeLayers * m.moe.experts * 3 * m.hidden * ffn) / 1e9);
 }
 
-export function weightsGiB(m: NormModel, q: { b: number; keep16?: boolean }, keep16: boolean): number {
-  const emb = Math.min(m.params, m.embedParams),
-    body = Math.max(0, m.params - emb);
-  return ((body * q.b + emb * embBits(q, keep16)) * 1e9) / 8 / GiB;
+/** Billions of parameters in feed-forward weights (gate, up, down): routed and shared experts, and dense FFN layers. */
+export function ffnParams(m: NormModel): number {
+  const moe = m.moe && m.moe.experts ? m.moe : null;
+  const dense = moe ? num(moe.denseLayers, 0) : m.layers,
+    shared = moe ? (m.layers - dense) * num(moe.shared, 0) * 3 * m.hidden * num(moe.sharedFfn, num(moe.expertFfn, m.ffn)) : 0;
+  return expertParams(m) + (shared + dense * 3 * m.hidden * m.ffn) / 1e9;
+}
+
+/** The layout of the published builds of `m` in format q, when they keep more than the embeddings at higher precision. */
+export function mixedLayout(m: NormModel, q: { mixed?: MixedLayout[] }): MixedLayout | null {
+  if (!q.mixed) return null;
+  const moe = expertParams(m) > 0,
+    hybrid = m.linearN > 0,
+    kind = { moe, hybrid, hybridMoe: moe && hybrid, mla: !!(m.mla && m.mla.kvLoraRank) };
+  return q.mixed.find((x) => kind[x.on]) || null;
+}
+
+export type WeightBits = Pick<WeightFormat, "b" | "keep16" | "enc16" | "mtp16" | "mixed">;
+export interface WeightPart {
+  part: string;
+  /** billions of parameters */
+  params: number;
+  bits: number;
+}
+export interface WeightParts {
+  /** GiB */
+  total: number;
+  /** GiB in routed experts */
+  experts: number;
+  /** GiB loaded but not read while writing text: vision encoder and MTP layer */
+  idle: number;
+  parts: WeightPart[];
+}
+
+/** Weight memory by part, as published checkpoints in format q store it. keep16 off: every weight in the format. */
+export function weightParts(m: NormModel, q: WeightBits, keep16: boolean): WeightParts {
+  const b = q.b,
+    hi = keep16 && !!q.keep16,
+    emb = Math.min(m.params, m.embedParams),
+    body0 = Math.max(0, m.params - emb),
+    eb = hi ? 16 : b;
+  const enc = Math.min(m.encoderParams, body0),
+    mtp = Math.min(m.mtpParams, body0 - enc),
+    body = body0 - enc - mtp,
+    encBits = hi && q.enc16 ? 16 : b,
+    mtpBits = hi && q.mtp16 ? 16 : b;
+  const lay = hi ? mixedLayout(m, q) : null,
+    inFormat = lay ? Math.min(body, lay.quant === "experts" ? expertParams(m) : ffnParams(m)) : body,
+    rest = body - inFormat,
+    head = lay && lay.head && !m.tied ? emb / 2 : 0;
+  // the original formula (every non-embedding weight in the format) plus what the published builds keep differently
+  const delta = enc * (encBits - b) + mtp * (mtpBits - b) + (lay ? rest * (lay.rest - b) : 0) + head * (b - eb);
+  const gib = (billions: number) => (billions * 1e9) / 8 / GiB;
+  const parts: WeightPart[] = [
+    { part: lay ? (lay.quant === "experts" ? "routed experts" : "feed-forward") : "weights", params: inFormat, bits: b },
+    { part: "attention and the rest", params: lay ? rest : 0, bits: lay ? lay.rest : b },
+    { part: head ? "embeddings" : "embeddings and LM head", params: emb - head, bits: eb },
+    { part: "LM head", params: head, bits: b },
+    { part: "vision encoder", params: enc, bits: encBits },
+    { part: "MTP layer", params: mtp, bits: mtpBits },
+  ].filter((p) => p.params > 0);
+  return {
+    total: gib(body0 * b + emb * eb + delta),
+    experts: gib(Math.min(expertParams(m), body) * b),
+    idle: gib(enc * encBits + mtp * mtpBits),
+    parts,
+  };
+}
+
+export function weightsGiB(m: NormModel, q: WeightBits, keep16: boolean): number {
+  return weightParts(m, q, keep16).total;
 }
 
 function embBits(q: { b: number; keep16?: boolean }, keep16: boolean): number {
@@ -524,7 +627,8 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const pre = Math.min(Math.max(0, Math.round(s.prefix || 0)), P);
   const eta = num(s.eta, E.eta),
     mfu = num(s.mfu, E.mfu);
-  const W = weightsGiB(m, q, s.keep16 !== false);
+  const wp = weightParts(m, q, s.keep16 !== false),
+    W = wp.total;
   const Ep = expertParams(m),
     expFrac = m.params ? Ep / m.params : 0;
   const kv = kvSeq(m, S, kq.b, s.kvMode === "exact", s.swa !== false, tp);
@@ -539,7 +643,8 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const kvOff = !!(off && offS.kv);
   // Expert tiers: fW is the share of the routed experts that leaves the GPU (the dense part stays). In RAM, or on NVMe
   // behind a RAM cache of cacheGB. hGpu / hRam / hDisk: the share of expert picks each tier answers.
-  const Eall = W * expFrac;
+  // the routed experts' own bytes: they take the format, whatever precision the rest keeps
+  const Eall = wp.experts;
   const tiers = expertTiers
     ? (() => {
         const offE = Eall * fW,
@@ -589,10 +694,12 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const mfuEff = s.mfu != null && isFinite(s.mfu) ? mfu : mfu * LOWP_MFU[cls];
   const bw = num(g.bwGBs, 500) * 1e9 * eta;
   const swaOn = s.swa !== false;
-  const Wexp_gpu = tiers ? Eall * tiers.fG : W_gpu * expFrac,
+  const Wexp_gpu = tiers ? Eall * tiers.fG : W > 0 ? W_gpu * (Eall / W) : 0,
     Wdense_gpu = W_gpu - Wexp_gpu;
   // the input embedding table is only looked up, never read in full (with expert tiers it stays on the GPU)
   const lookupGiB = Math.min(Wdense_gpu, ((lookupParams(m) * 1e9 * embBits(q, s.keep16 !== false)) / 8 / GiB) * (tiers ? 1 : 1 - fW));
+  // the vision encoder and the MTP layer are loaded but not read while writing text (no speculative decoding)
+  const idleGiB = Math.min(Wdense_gpu - lookupGiB, wp.idle * (tiers ? 1 : 1 - fW));
   // per token, a layer picks `active` of `experts`; a tier holding share f that answers share h of the picks has each of
   // its experts picked with probability aPick·h/f, so a step of b tokens touches 1 − (1 − aPick·h/f)^b of the tier
   const aPick = m.moe && m.moe.experts ? Math.min(1, num(m.moe.active, 2) / m.moe.experts) : 1;
@@ -688,7 +795,7 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const k = Math.max(1, Math.round(users * num(s.burst, 0.05)));
   const ppEff = pp > 1 ? pp * 0.9 : 1,
     tfPre = tp * tfPer * 1e12 * ppEff * mfuEff;
-  const wFloorFor = (I: number) => (Math.ceil(Math.max(1, I) / chunk) * (Wdense_gpu + Wexp_gpu) * GiB) / (tp * bw);
+  const wFloorFor = (I: number) => (Math.ceil(Math.max(1, I) / chunk) * (Wdense_gpu - idleGiB + Wexp_gpu) * GiB) / (tp * bw);
   const prefCommFor = (I: number) =>
     s.comm !== false && tp > 1 ? 2 * m.layers * Math.ceil(Math.max(1, I) / chunk) * allReduce(chunk * m.hidden * 2, tp, link) : 0;
   const tPre = Fpre / tfPre,
@@ -708,7 +815,7 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
       Bd = 1 + others;
     const touched =
       m.moe && m.moe.experts ? 1 - Math.pow(1 - Math.min(1, num(m.moe.active, 2) / m.moe.experts), Math.max(1, Bd / pp)) : 1;
-    const bytesW = (Wdense_gpu - lookupGiB + Wexp_gpu * (tiers ? cover(tiers.fG, tiers.hGpu, Bd / pp) : touched)) * GiB;
+    const bytesW = (Wdense_gpu - lookupGiB - idleGiB + Wexp_gpu * (tiers ? cover(tiers.fG, tiers.hGpu, Bd / pp) : touched)) * GiB;
     const o = offAt(Bd);
     const bytesKV = kvOff ? 0 : Bd * kvAvg.stored;
     const tMem = (bytesW / tp + bytesKV / (tp * pp)) / bw;
@@ -796,7 +903,7 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     warn.push("colibri's speeds are measured with one user. For " + users + " users at once, treat them as optimistic: serving runtimes like vLLM batch many users better.");
   return {
     engine: engKey, E, T, model: m, gpu: g, q, kq, users, seqs, Br, S, O, P, pre,
-    W, W_gpu, W_off, fW, Ep, expFrac, touched, kv, kvUserGpu, kvUserRam,
+    W, wParts: wp.parts, W_gpu, W_off, fW, Ep, expFrac, touched, kv, kvUserGpu, kvUserRam,
     kvOff, KV_gpu, KV_off, offBytes, fw, graphs, comm, act, other,
     shared, llm, used, totalRep, total: T.G * memGB, usablePerGpu, usableRep,
     ratio, fits, eta, mfu: mfuEff, cls, tfPer, Fdec, Fcpu, Fpre, bytesW: bytesW / GiB, bytesKV: bytesKV / GiB,

@@ -10,6 +10,12 @@
  *     the runtime table is compared without it. They are checked against colibri's measurements in the calibration tests.
  *  4. "auto" picks vLLM for NVFP4 on GPUs without FP4 tensor cores (TensorRT-LLM's NVFP4 needs Blackwell). The random
  *     settings name the runtime for NVFP4, so both engines use the same one.
+ *  5. Quantized weights follow the published checkpoints: the vision encoder (and, in 4-bit builds, the MTP layer) stays
+ *     16-bit, and some 4-bit builds keep more at higher precision (WQ[].mixed: attention of hybrid and MLA models in
+ *     NVFP4, everything but the routed experts in MXFP4 and in AWQ builds of hybrid MoE models). The original is given
+ *     the embedding total that gives the same weights (tests/fixtures/for-original.ts), and the new format fields are
+ *     left out of the lookup-table comparison. The routed experts' own bytes, not their share of the parameters, set
+ *     what expert tiers move and what a step reads (speed only).
  * Memory, GPU counts, fine-tuning and the RAG stack must then match exactly. Speeds, first-word times and costs changed
  * on purpose (prompt reading, compute precision, all-reduce latency) and are checked against published measurements in
  * tests/engine.calibration.test.ts instead.
@@ -19,15 +25,11 @@ import { describe, expect, it } from "vitest";
 import * as engine from "@/lib/engine";
 import type { EngineSettings, Gpu, Model, StackItem } from "@/lib/engine";
 import { COMPANIONS, COMPANION_INDEX, GPUS, MODELS } from "@/lib/catalog";
+import { forOriginal } from "./fixtures/for-original";
 
 const require = createRequire(import.meta.url);
 const original = require("./fixtures/original-engine.cjs");
 original.WQ.awq.b = engine.WQ.awq.b; // intended difference 2
-
-/** Intended difference 1: what the original needs to compute the corrected embedding total. */
-function forOriginal(m: Model): Model {
-  return m.tied || m.embedParams == null ? m : { ...m, embedParams: m.embedParams / 2 };
-}
 
 /** Results that describe memory, fit and server size (not speed). */
 const MEMORY_KEYS = [
@@ -37,6 +39,9 @@ const MEMORY_KEYS = [
 ] as const;
 function memoryOf(r: Record<string, unknown>) {
   return Object.fromEntries(MEMORY_KEYS.map((k) => [k, r[k]]));
+}
+function without<T extends object>(o: T, keys: string[]) {
+  return Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
 }
 
 function rng(seed: number) {
@@ -180,7 +185,7 @@ describe("engine parity with the original planner", () => {
       for (const g of SAMPLE_GPUS) {
         const s = next();
         const nOverride = cases % 4 === 0 ? [1, 2, 8][cases % 3] : undefined;
-        expectSame(memoryOf(engine.inference(s, g, m, nOverride)), memoryOf(original.inference(s, g, forOriginal(m), nOverride)), `${m.id}@${g.id}`);
+        expectSame(memoryOf(engine.inference(s, g, m, nOverride)), memoryOf(original.inference(s, g, forOriginal(m, s), nOverride)), `${m.id}@${g.id}`);
         cases++;
       }
     }
@@ -191,13 +196,13 @@ describe("engine parity with the original planner", () => {
     const next = settingsFactory(7);
     for (const m of MODELS.filter((_, i) => i % 6 === 0)) {
       const s = { ...next(), hw: "single" as const };
-      for (const g of SAMPLE_GPUS) expect(engine.minGpus(s, g, m).n, `minGpus ${m.id}@${g.id}`).toBe(original.minGpus(s, g, forOriginal(m)).n);
+      for (const g of SAMPLE_GPUS) expect(engine.minGpus(s, g, m).n, `minGpus ${m.id}@${g.id}`).toBe(original.minGpus(s, g, forOriginal(m, s)).n);
     }
     const s = next();
     for (const id of ["llama-3.3-70b", "deepseek-v3", "qwen3-8b"]) {
       const m = MODELS.find((x) => x.id === id) as Model;
       const pick = (rows: { gpu: Gpu; fits: boolean; ratio: number }[]) => rows.map((x) => ({ id: x.gpu.id, fits: x.fits, ratio: x.ratio }));
-      expectSame(pick(engine.compareAll(s, GPUS, m)), pick(original.compareAll(s, GPUS, forOriginal(m))), `compareAll ${id}`);
+      expectSame(pick(engine.compareAll(s, GPUS, m)), pick(original.compareAll(s, GPUS, forOriginal(m, s))), `compareAll ${id}`);
     }
   });
 
@@ -208,7 +213,9 @@ describe("engine parity with the original planner", () => {
         const s = next();
         const a = engine.finetune(s, g, m),
           b = original.finetune(s, g, forOriginal(m));
-        expectSame({ ...a, model: { ...a.model, embedParams: 0 } }, { ...b, model: { ...b.model, embedParams: 0 } }, `ft ${m.id}@${g.id}`);
+        // the normalised model: embedParams differs on purpose (difference 1), encoder and MTP sizes are new (5)
+        const model = (x: object) => ({ ...without(x, ["encoderParams", "mtpParams"]), embedParams: 0 });
+        expectSame({ ...a, model: model(a.model) }, { ...b, model: model(b.model) }, `ft ${m.id}@${g.id}`);
       }
     }
   });
@@ -234,8 +241,14 @@ describe("engine parity with the original planner", () => {
   it("exports the same lookup tables", () => {
     for (const key of ["WQ", "KQ", "ENGINES", "NETS", "HOSTS", "OPTIM", "PCIE", "STD_RAM", "TASKS", "CPREC", "CDEF", "GiB"] as const) {
       const mine = (engine as Record<string, unknown>)[key];
-      // intended difference 3: the colibri runtime is new
-      expectSame(key === "ENGINES" ? Object.fromEntries(Object.entries(engine.ENGINES).filter(([k]) => k !== "colibri")) : mine, original[key], key);
+      // intended difference 3: the colibri runtime is new; 5: the formats' higher-precision layouts are new
+      const shown =
+        key === "ENGINES"
+          ? Object.fromEntries(Object.entries(engine.ENGINES).filter(([k]) => k !== "colibri"))
+          : key === "WQ"
+            ? Object.fromEntries(Object.entries(engine.WQ).map(([k, q]) => [k, without(q, ["enc16", "mtp16", "mixed"])]))
+            : mine;
+      expectSame(shown, original[key], key);
     }
   });
 });
