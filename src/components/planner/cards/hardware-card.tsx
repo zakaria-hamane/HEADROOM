@@ -11,7 +11,7 @@ import { Picker } from "@/components/planner/picker";
 import { GPUS, SEGMENT_LABEL } from "@/lib/catalog";
 import { migProfiles, NETS, single, type Gpu } from "@/lib/engine";
 import { CUSTOM_GPU_FIELDS, GPU_COUNTS } from "@/lib/planner/defaults";
-import { nf } from "@/lib/planner/format";
+import { migGpuText, nf } from "@/lib/planner/format";
 import { gpuSpecs, gpuSub } from "@/lib/planner/specs";
 import { currentGpu } from "@/lib/planner/state";
 
@@ -52,7 +52,7 @@ export function HardwareCard() {
     hint = state.autoN
       ? fitN
         ? `Auto picked ${G}: the smallest count that fits`
-        : "The model doesn't fit in one slice: pick a larger slice"
+        : "The model doesn't fit in one slice: pick a larger slice or whole GPUs"
       : fitN
         ? fitN === G
           ? "The smallest count that fits"
@@ -149,15 +149,34 @@ export function HardwareCard() {
             ))}
           </Select>
           <Hint>
-            Each slice has its own memory, bandwidth and compute, and runs its own copy of the model. The RAG &amp; agent models get the smallest
-            slice that holds them. Cost and power count your share of each GPU.
+            Each slice has its own memory, bandwidth and compute, and runs its own copy of the model. Cost and power count your share of each
+            GPU.
           </Hint>
+          {mig && inf && inf.st.gpuMem > 0 ? (
+            <div className="mt-1.5 grid gap-1.5">
+              <span className="text-xs font-semibold text-muted">RAG &amp; agent models</span>
+              <Segmented<"shared" | "own">
+                label="Where the RAG and agent models run"
+                value={state.migRag}
+                onChange={(v) => set("migRag", v)}
+                options={[
+                  { value: "shared", label: "In the LLM's slice" },
+                  { value: "own", label: "A slice of their own" },
+                ]}
+              />
+              <Hint>
+                {state.migRag === "shared"
+                  ? "They run next to the LLM, so the plan uses only the LLM's slices. With several copies, each slice keeps room for them."
+                  : "They get the smallest slice that holds them, so they don't take memory from the LLM."}
+              </Hint>
+            </div>
+          ) : null}
           {mig ? (
             <p className="font-mono text-[12.5px] text-muted">
               <b className="text-fg">
                 {mig.slices} × {mig.profile.name}
               </b>{" "}
-              for the LLM
+              for the LLM{mig.shared ? " and the RAG & agent models" : ""}
               {mig.rag ? (
                 <>
                   {" "}
@@ -166,7 +185,7 @@ export function HardwareCard() {
               ) : mig.ragShare ? (
                 <> + a whole GPU for the RAG &amp; agent models</>
               ) : null}{" "}
-              ≈ <b className="text-fg">{mig.gpus}</b> GPU{mig.gpus > 1 ? "s" : ""}
+              ≈ <b className="text-fg">{migGpuText(mig)}</b>
             </p>
           ) : null}
         </div>

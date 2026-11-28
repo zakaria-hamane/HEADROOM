@@ -12,11 +12,18 @@ const stackOf = (id: string) => presetStack(PRESETS.find((p) => p.id === id)?.id
 
 export const TEMPLATES: PlanTemplate[] = [
   {
+    id: "half-h100-rag",
+    title: "Agentic RAG on half an H100",
+    description: "Qwen3.6-35B-A3B (NVIDIA NVFP4, thinking off) on one MIG 3g.40gb slice for 25 people asking at once, with Qwen3-Embedding-0.6B and the BGE reranker in the same slice.",
+    mode: "inf",
+    apply: { mig: "3g.40gb" },
+  },
+  {
     id: "team-assistant",
-    title: "Team assistant with RAG",
+    title: "Team assistant on 2× L40S",
     description: "Qwen3.6-35B-A3B (FP8, thinking off) on L40S for 50 people asking at once, with embeddings, reranker and document parsing.",
     mode: "inf",
-    apply: {},
+    apply: { modelId: "qwen3.6-35b-a3b", gpuId: "l40s", wq: "fp8", kvq: "fp8", users: 50, stack: stackOf("pilot") },
   },
   {
     id: "llama-70b-h100",
@@ -85,5 +92,6 @@ export const TEMPLATES: PlanTemplate[] = [
 export function templateState(id: string): PlannerState | null {
   const t = TEMPLATES.find((x) => x.id === id);
   if (!t) return null;
-  return { ...defaultState(), ...structuredClone(t.apply) };
+  // whole GPUs unless the template asks for MIG slices (the default plan uses them)
+  return { ...defaultState(), mig: "", ...structuredClone(t.apply) };
 }

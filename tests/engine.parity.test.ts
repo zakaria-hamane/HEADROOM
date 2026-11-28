@@ -8,6 +8,8 @@
  *  2. INT4 AWQ / GPTQ is 4.156 bits per weight (group 128 with scale and zero), not 4.25.
  *  3. The colibri runtime and its MoE expert tiers (offload.experts) are new: the random settings leave them out, and
  *     the runtime table is compared without it. They are checked against colibri's measurements in the calibration tests.
+ *  4. "auto" picks vLLM for NVFP4 on GPUs without FP4 tensor cores (TensorRT-LLM's NVFP4 needs Blackwell). The random
+ *     settings name the runtime for NVFP4, so both engines use the same one.
  * Memory, GPU counts, fine-tuning and the RAG stack must then match exactly. Speeds, first-word times and costs changed
  * on purpose (prompt reading, compute precision, all-reduce latency) and are checked against published measurements in
  * tests/engine.calibration.test.ts instead.
@@ -52,7 +54,7 @@ function settingsFactory(seed: number) {
   const pick = <T,>(a: readonly T[]): T => a[Math.floor(r() * a.length)];
   const bool = () => r() < 0.5;
   const range = (lo: number, hi: number) => lo + r() * (hi - lo);
-  return (): EngineSettings => ({
+  const make = (): EngineSettings => ({
     wq: pick(Object.keys(engine.WQ)),
     kvq: pick(Object.keys(engine.KQ)),
     engine: pick(["auto", ...Object.keys(original.ENGINES)]), // intended difference 3
@@ -124,6 +126,11 @@ function settingsFactory(seed: number) {
     ftOffOn: bool(),
     ftOff: { optim: bool(), grads: bool(), weights: bool(), act: bool() },
   });
+  // intended difference 4: name the NVFP4 runtime instead of leaving it to "auto"
+  return (): EngineSettings => {
+    const s = make();
+    return s.wq === "nvfp4" && s.engine === "auto" ? { ...s, engine: "trtllm" } : s;
+  };
 }
 
 function compare(a: unknown, b: unknown, path: string, out: string[]) {

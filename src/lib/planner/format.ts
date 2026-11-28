@@ -34,6 +34,13 @@ export function fmtP(b: number): string {
 export function gpuLabel(g: Pick<Gpu, "name">): string {
   return (g.name || "GPU").replace(/^NVIDIA /, "").replace(/^AMD /, "");
 }
+/** Physical GPUs a MIG plan takes: "half a GPU" for one half-GPU slice, "≈ 62% of a GPU", or "2 GPUs". `used`: GPUs' worth of slices. */
+export function migGpuText(m: { gpus: number; used: number }): string {
+  if (m.gpus > 1) return `${m.gpus} GPUs`;
+  if (Math.abs(m.used - 0.5) < 1e-6) return "half a GPU";
+  if (m.used < 0.999) return `${nf(m.used * 100, 0)}% of a GPU`;
+  return "1 GPU";
+}
 export function duration(seconds: number): string {
   if (!isFinite(seconds)) return "–";
   if (seconds < 3600) return nf(seconds / 60, 0) + " min";

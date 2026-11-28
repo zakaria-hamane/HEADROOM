@@ -3,7 +3,7 @@ import { StatusPill } from "@/components/ui/status";
 import { TASKS } from "@/lib/engine";
 import { runInference } from "@/lib/planner/compute";
 import { defaultState } from "@/lib/planner/defaults";
-import { gb, gpuLabel, money, nf, spd, tm } from "@/lib/planner/format";
+import { gb, gpuLabel, migGpuText, money, nf, spd, tm } from "@/lib/planner/format";
 
 const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)"];
 
@@ -39,10 +39,11 @@ export function HeroPreview() {
               {stackRows.length ? ` + ${stackRows.length} RAG models` : ""}
             </p>
             <p className="truncate text-xs text-muted">
-              {nf(r.users, 0)} users · {nf(r.S, 0)}-token context · {r.T.G}× {gpuLabel(r.gpu)}
+              {nf(r.users, 0)} users · {nf(r.S, 0)}-token context ·{" "}
+              {r.mig ? `${r.mig.slices}× MIG ${r.mig.profile.name} on ${gpuLabel(r.mig.whole)}` : `${r.T.G}× ${gpuLabel(r.gpu)}`}
             </p>
           </div>
-          <span className="hidden rounded-full border border-line-2 px-2 py-0.5 font-mono text-[11px] text-muted sm:inline">auto: {r.T.G} GPUs</span>
+          <span className="hidden rounded-full border border-line-2 px-2 py-0.5 font-mono text-[11px] text-muted sm:inline">{r.mig ? migGpuText(r.mig) : `auto: ${r.T.G} GPU${r.T.G > 1 ? "s" : ""}`}</span>
         </div>
         <div className="mt-4 flex items-center justify-between">
           <StatusPill ratio={r.ratio} />

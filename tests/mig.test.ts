@@ -40,7 +40,7 @@ describe("MIG profile tables", () => {
 
 describe("planning on MIG slices", () => {
   // pinned to a 31B dense model in INT8 so the slice counts below do not depend on the planner default
-  const base = { ...defaultState(), modelId: "gemma-4-31b", wq: "int8", gpuId: "h100-nvl", users: 10 };
+  const base = { ...defaultState(), modelId: "gemma-4-31b", wq: "int8", gpuId: "h100-nvl", users: 10, mig: "", migRag: "own" as const };
 
   it("runs one model copy per slice and gives the RAG models their own slice", () => {
     const r = runInference({ ...base, mig: "3g.47gb" });
@@ -56,8 +56,24 @@ describe("planning on MIG slices", () => {
     expect(r.st.rows.length).toBeGreaterThan(0);
   });
 
+  it("can run the RAG models inside the LLM's slice: no extra slice, their memory kept free in it", () => {
+    const own = runInference({ ...base, mig: "3g.47gb", users: 4, autoN: false, n: 1 });
+    const shared = runInference({ ...base, mig: "3g.47gb", users: 4, autoN: false, n: 1, migRag: "shared" });
+    expect(shared.mig?.shared).toBe(true);
+    expect(shared.mig?.rag).toBeNull();
+    expect(shared.other).toBeCloseTo(shared.st.gpuMem, 9);
+    expect(shared.st.gpuMem).toBeGreaterThan(0);
+    expect(shared.used).toBeCloseTo(own.used + shared.st.gpuMem, 6);
+    // one half-GPU slice and nothing else: half a GPU, priced as half
+    expect(shared.mig?.used).toBeCloseTo(0.5, 9);
+    expect(shared.mig?.gpus).toBe(1);
+    expect(shared.costHr).toBeLessThan(own.costHr);
+    // without GPU-side RAG models there is nothing to share
+    expect(runInference({ ...base, mig: "3g.47gb", migRag: "shared", stack: [] }).mig?.shared).toBe(false);
+  });
+
   it("ignores the setting on GPUs without MIG and in fine-tuning or cluster setups", () => {
-    const l40s = { ...defaultState(), mig: "3g.47gb" };
+    const l40s = { ...defaultState(), gpuId: "l40s", mig: "3g.47gb" };
     expect(runInference(l40s).mig).toBeNull();
     expect(runInference({ ...base, mig: "3g.47gb", hw: "cluster" }).mig).toBeNull();
     expect(runInference({ ...base, mig: "no-such-profile" }).mig).toBeNull();

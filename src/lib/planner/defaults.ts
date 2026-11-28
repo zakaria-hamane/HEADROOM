@@ -39,6 +39,8 @@ export interface PlannerState {
   hw: "single" | "cluster";
   /** NVIDIA MIG profile to split each GPU into ("" = whole GPUs). Single server, inference only. */
   mig: string;
+  /** On MIG: the RAG & agent models run inside the LLM's slice ("shared") or get the smallest slice of their own ("own"). */
+  migRag: "shared" | "own";
   n: number;
   autoN: boolean;
   nodes: number;
@@ -113,12 +115,18 @@ function pickId(map: Record<string, unknown>, ids: string[], first: string): str
   return first;
 }
 
-/** Qwen3.6-35B-A3B: strongest measured tool use and long-context accuracy among small, fast (3B-active) open models, Apache-2.0, official FP8. See docs/default-model-research.md. */
+/** The default plan: agentic RAG on half an H100 (one MIG 3g.40gb slice, RAG models inside it). Qwen3.6-35B-A3B in
+    NVIDIA's NVFP4 build (vLLM on Hopper): the most accurate open model with a sub-second first word that fits the slice.
+    Qwen3.8-27B scores higher but, being dense, takes ≈ 2 s to its first word there. See docs/default-model-research.md. */
 export const DEFAULT_MODEL_ID = pickId(MODEL_INDEX, ["qwen3.6-35b-a3b"], MODELS[0].id);
-export const DEFAULT_GPU_ID = pickId(GPU_INDEX, ["l40s", "nvidia-l40s"], GPUS[0].id);
+export const DEFAULT_GPU_ID = pickId(GPU_INDEX, ["h100-sxm"], GPUS[0].id);
 
 /** RAG & agent stack starting points. */
 export const PRESETS: { id: string; label: string; ids: string[] }[] = [
+  // the default: the most accurate commercially usable embedding and reranker under 1B (docs/default-model-research.md)
+  { id: "agentic", label: "Agentic RAG", ids: ["qwen3-embedding-0.6b", "bge-reranker-v2-m3"] },
+  { id: "agentic-docs", label: "Agentic RAG + parsing", ids: ["qwen3-embedding-0.6b", "bge-reranker-v2-m3", "ovisocr3"] },
+  { id: "arfr", label: "Arabic / French RAG", ids: ["pplx-embed-v1-0.6b", "bge-reranker-v2-m3", "ovisocr3"] },
   { id: "pilot", label: "Starter RAG", ids: ["bge-m3", "bge-reranker-v2-m3", "granite-docling-258m"] },
   { id: "deck", label: "Full RAG + voice", ids: ["bge-m3", "bge-reranker-v2-m3", "granite-docling-258m", "whisper-large-v3", "silma-tts"] },
   { id: "min", label: "Minimal RAG", ids: ["bge-m3", "bge-reranker-v2-m3"] },
@@ -170,11 +178,12 @@ export const DEFAULT_STATE: PlannerState = {
   custom: null,
   gpuId: DEFAULT_GPU_ID,
   customGpu: null,
-  wq: "fp8",
+  wq: "nvfp4",
   kvq: "fp8",
   engine: "auto",
   hw: "single",
-  mig: "",
+  mig: "3g.40gb",
+  migRag: "shared",
   n: 8,
   autoN: true,
   nodes: 2,
@@ -182,7 +191,7 @@ export const DEFAULT_STATE: PlannerState = {
   tp: 8,
   pp: 2,
   net: "ib400",
-  users: 50,
+  users: 25,
   batch: 1,
   seq: 8192,
   out: 512,

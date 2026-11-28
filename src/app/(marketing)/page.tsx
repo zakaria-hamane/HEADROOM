@@ -72,7 +72,7 @@ function seventyB() {
   return ["h100-sxm", "h200-sxm", "b200", "mi300x", "l40s", "rtx-pro-6000-server"]
     .filter((id) => GPU_INDEX[id])
     .map((id) => {
-      const r = runInference({ ...defaultState(), modelId: "llama-3.3-70b", gpuId: id, wq: "fp8", kvq: "fp8", users: 32, seq: 8192, stack: [] });
+      const r = runInference({ ...defaultState(), mig: "", modelId: "llama-3.3-70b", gpuId: id, wq: "fp8", kvq: "fp8", users: 32, seq: 8192, stack: [] });
       return { id, name: gpuLabel(r.gpu), n: r.fitN, speed: r.speed, ttft: r.ttftK, perMTok: r.price ? r.perMTok : null, costHr: r.price ? r.costHr : null };
     });
 }

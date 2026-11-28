@@ -114,7 +114,7 @@ export function fitTable(m: Model): FitRow[] {
     .filter((g): g is Gpu => Boolean(g))
     .map((g) => {
       const wq = g.vendor === "Apple" || g.segment === "consumer" ? "q4_k_m" : g.fp8 ? "fp8" : "awq";
-      const base = { ...defaultState(), modelId: m.id, gpuId: g.id, wq, kvq: g.vendor === "Apple" || g.segment === "consumer" ? "q8_0" : "fp8", stack: [], seq: 8192, engine: "auto" };
+      const base = { ...defaultState(), mig: "", modelId: m.id, gpuId: g.id, wq, kvq: g.vendor === "Apple" || g.segment === "consumer" ? "q8_0" : "fp8", stack: [], seq: 8192, engine: "auto" };
       const s1 = inferenceSettings({ ...base, users: 1 }, 0);
       const s32 = inferenceSettings({ ...base, users: 32 }, 0);
       const a = minGpus(s1, g, m),

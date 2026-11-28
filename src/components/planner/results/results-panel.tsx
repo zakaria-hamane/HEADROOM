@@ -11,7 +11,7 @@ import { Tweened } from "@/components/planner/results/tweened";
 import { OPTIM, roundUp, STD_RAM } from "@/lib/engine";
 import type { FtRun, InfRun } from "@/lib/planner/compute";
 import { READ_TPS, type PlannerState } from "@/lib/planner/defaults";
-import { duration, gb, gpuLabel, money, ms, nf, pc, spd, tm } from "@/lib/planner/format";
+import { duration, gb, gpuLabel, migGpuText, money, ms, nf, pc, spd, tm } from "@/lib/planner/format";
 import { methodLabel } from "@/lib/planner/report";
 import { cn } from "@/lib/utils";
 
@@ -312,7 +312,7 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
     ...(r.mig
       ? [
           {
-            text: `MIG: ${r.mig.slices} × ${r.mig.profile.name}${r.mig.rag ? ` + ${r.mig.rag.name} for RAG` : r.mig.ragShare ? " + 1 GPU for RAG" : ""} ≈ ${r.mig.gpus} GPU${r.mig.gpus > 1 ? "s" : ""}`,
+            text: `MIG: ${r.mig.slices} × ${r.mig.profile.name}${r.mig.shared ? " with RAG inside" : r.mig.rag ? ` + ${r.mig.rag.name} for RAG` : r.mig.ragShare ? " + 1 GPU for RAG" : ""} ≈ ${migGpuText(r.mig)}`,
           },
         ]
       : []),
@@ -323,8 +323,8 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
     { name: "KV cache", value: r.KV_gpu, color: SERIES[1] },
     { name: "Runtime, CUDA graphs & buffers", value: r.fw + r.graphs + r.comm, color: SERIES[2] },
     { name: "Activations", value: r.act, color: SERIES[3] },
-    // on MIG the RAG & agent models sit on their own slice, not in the LLM's
-    { name: "RAG & agent models", value: r.mig ? 0 : companionsGpu, color: SERIES[4] },
+    // on MIG the RAG & agent models sit in the LLM's slice or on a slice of their own (then not in this bar)
+    { name: "RAG & agent models", value: r.mig && !r.mig.shared ? 0 : companionsGpu, color: SERIES[4] },
     { name: "Other GPU memory", value: +state.other || 0, color: SERIES[5] },
   ];
   const warn = [...r.warn];
@@ -444,7 +444,7 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
       <MiniGrid
         cols={3}
         items={[
-          ["GPUs", r.mig ? `${r.mig.gpus}× ${gpuLabel(r.mig.whole)} (MIG)` : `${T.G}× ${gpuLabel(g)}`],
+          ["GPUs", r.mig ? `${migGpuText(r.mig)} · ${gpuLabel(r.mig.whole)} (MIG)` : `${T.G}× ${gpuLabel(g)}`],
           ["CPU", `${r.cores} cores`],
           ["RAM", `${roundUp(r.ramNeed + ST.ram, STD_RAM)} GB`],
         ]}

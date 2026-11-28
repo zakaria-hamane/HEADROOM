@@ -1,99 +1,138 @@
-# Choosing Headroom's default LLM (November 2026)
+# Choosing Headroom's default plan (November 2026)
 
-The goal was a small, fast open-weight model that is good at RAG, tool calling and agentic RAG, is ready for production, and has a fast first token.
+**Goal:** the smallest, most accurate LLM and agentic RAG models that run smoothly on **half an H100** with a fast first token.
 
-**Pick: Qwen3.6-35B-A3B in FP8, served with thinking off.** It replaces Gemma 4 31B as the planner's default.
+**Pick: everything on one MIG 3g.40gb slice of an H100.**
 
-## Why
+- **LLM:** Qwen3.6-35B-A3B in NVIDIA's NVFP4 build ([nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4)), served by vLLM with thinking off.
+- **Embedding:** Qwen3-Embedding-0.6B.
+- **Reranker:** BGE Reranker v2 M3.
+- The embedding model and the reranker run inside the LLM's slice.
 
-- **Tool use.** It scores 85 on Artificial Analysis's τ²-Telecom with thinking off (95 with thinking on). The Qwen3.5 version of the same architecture reports BFCL-V4 67.3 and τ² 81.2 on its model card.
-- **Long context.** It scores 64 on AA's long-context reasoning test with thinking off (72 with it on). Gemma 4 26B-A4B scores 66 and gpt-oss-20b 31–35.
-- **Fast first token.** Only about 3B of its 36B parameters are used per token, so it reads prompts about 5× faster than a dense 31B model.
-  - In Headroom's engine, an 8K-token prompt takes 0.11 s on one H100 and 0.37 s on L40S. Gemma 4 31B takes 0.63 s and 1.55 s.
-  - Its KV cache is tiny: 30 of its 40 layers are linear attention.
-- **Production fit.**
-  - Apache-2.0 license, with an official FP8 checkpoint.
-  - Mature vLLM and SGLang support: tool parser `qwen3_coder`, reasoning parser `qwen3`.
-  - vLLM can enforce the exact tool-call format, and a draft-token head (MTP) is built in.
-- **Default plan.** Two L40S comfortably serve 50 people asking at once:
-  - 63% of memory;
-  - 17.5 tok/s per user;
-  - 1.15 s from question to first word, retrieval included;
-  - the LLM 49% busy;
-  - $1.75 per 1M tokens.
+The default plan, as Headroom computes it:
 
-  With Gemma 4 31B the same hardware handled 25 people.
+| Setting | Value |
+|---|---|
+| Users | 25 asking at once |
+| Context | 8K tokens per conversation |
+| Memory | 86% of the slice (29.3 of 34.0 GB usable) |
+| Speed | 56 tok/s per user |
+| Question to first word | 0.36 s, retrieval included |
+| LLM load | 16% busy |
+| Cost | $0.69 per 1M tokens ($2.03/h: half an H100) |
+
+The previous default was 2× L40S for 50 users. It is still the "Team assistant on 2× L40S" template.
+
+The new Hardware option **"RAG & agent models: in the LLM's slice"** is what makes this a half-GPU plan. Before, MIG plans always gave the RAG models a slice of their own (1g.10gb here), which took the plan to 5/8 of the GPU.
+
+## The LLM
+
+**Why Qwen3.6-35B-A3B on half an H100:**
+- **Fast first word.** Only about 3B of its 36B parameters work per token. On 3/7 of an H100's compute, the LLM's share of the first word for an 8K-token prompt is about 0.27 s, with other users' prompts arriving at the same time.
+- **Accurate.** It has the strongest tool use and long-context scores of the models that keep the first word under half a second there. It scores 95 / 85 on Artificial Analysis's τ²-Telecom (thinking on / off) and 72 / 64 on AA-LCR.
+- **A near-lossless 4-bit build.** The FP8 build (37.5 GB) doesn't fit a 40 GB slice. NVIDIA's NVFP4 build does:
+  - It lists Hopper support, with `vllm serve nvidia/Qwen3.6-35B-A3B-NVFP4 --quantization modelopt --reasoning-parser qwen3`.
+  - NVIDIA's BF16 → NVFP4 results: τ²-Telecom 95.5 → 94.7, AA-LCR 62.0 → 62.0, IFBench 62.3 → 62.8.
+  - It is the most downloaded 4-bit build (3.5M).
+  - H100 has no FP4 tensor cores, so vLLM runs the 4-bit experts with Marlin kernels (16-bit compute) and its attention layers in FP8.
+  - Headroom now picks vLLM, not TensorRT-LLM, for NVFP4 on GPUs without FP4.
+- **Tiny KV cache.** 30 of its 40 layers are linear attention, so 25 users at 8K take only 3.5 GB.
+
+**Shortlist on the default plan.** Each row is the same plan (half an H100, RAG models inside, 25 users, 8K context) with only the LLM changed:
+
+| Model | Weights | Memory | First word | Speed per user | LLM busy | AA τ³-Banking (thinking / off) | AA-LCR (thinking / off) |
+|---|---|---|---|---|---|---|---|
+| **Qwen3.6-35B-A3B, NVFP4** | 20.2 GB | 86% | **0.36 s** | 56 tok/s | 16% | 9.3 / 5.4 | 71.7 / 64.3 |
+| Qwen3.8-27B, INT4 | 16.9 GB | 96% | 2.10 s | 10 tok/s | 86% | **48.0 / 20.0** | **82.0 / 69.3** |
+| gpt-oss-20b, MXFP4 | 11.9 GB | 59% | 0.37 s | 63 tok/s | 14% | not listed | 35 / 31 |
+| Gemma 4 26B-A4B, INT4 | 13.5 GB | 75% | 0.43 s | 48 tok/s | 19% | not listed | 66 |
+| Qwen3.5-9B, FP8 | 10.9 GB | 62% | 0.50 s | 51 tok/s | 17% | 7.0 (thinking) | 70 / 46 |
+
+**Why the others lost:**
+- **Qwen3.8-27B** (August 2026, dense, Apache-2.0) is the most accurate small model that fits: AA Intelligence Index v5 20.1, IFBench 79.5, and 82% of AA-Omniscience answers not hallucinated with thinking off.
+  - It is dense, so it reads prompts about 8× slower than a 3B-active model. On half an H100 the first word takes 2.1 s, and 25 users keep it 86% busy.
+  - Run it on a whole H100 or more when long multi-step agent tasks matter more than the first word.
+  - vLLM issue #69190: INT4 builds can drop tool calls with thinking on.
+- **gpt-oss-20b** is the cheapest and fastest, but its reasoning can't be switched off and its long-context scores are weak.
+- **Gemma 4 26B-A4B** has the lowest hallucination rate (Vectara 5.2%), but weaker tool calling, and vLLM's tool path for it has open bugs.
+- **Qwen3.5-9B** has strong tool scores for its size but weak long context with thinking off (AA-LCR 46).
+- **Not run in Headroom:**
+  - **Inkling-2-Mini** (17 Nov 2026, 3.4B active, AA index 20.1, Apache-2.0) would be the pick for accuracy and speed, but its vLLM support isn't ready on H100. The image lacks sm90 kernels (#69046), tool calls go missing (#70298), and its reasoning can't be fully turned off.
+  - **Nanbeige4.3-33B** (AA index 20.4) is dense, with full attention in all 52 layers. Its 22.6 GB INT4 build leaves no room for KV cache on the slice.
 
 **Watch:**
-- **Thinking mode.** Thinking is on by default in Qwen3.6; send `enable_thinking: false` for chat and RAG.
-- **Hallucinations.** On Vectara's hallucination leaderboard the 3.5 version sits mid-pack at 10.5% (3.6 isn't listed yet). If grounding matters most, see Gemma 4 26B-A4B below.
-- **Arabic.** The cards claim 201 languages but don't name Arabic: test your languages.
-- **Prefix caching** for its linear-attention layers is still experimental in vLLM.
+- **Thinking off costs agent accuracy.** On AA's τ³-Banking, Qwen3.6-35B-A3B falls from 9.3 to 5.4 with thinking off. For agents that must follow long policies, allow `enable_thinking` or `reasoning_effort` per request, and measure the first word in that mode.
+- **The real file is larger than Headroom counts.** Headroom counts the NVFP4 weights at 20.2 GB. NVIDIA's file is 23.4 GB (21.8 GiB), because it keeps attention in FP8 and the vision encoder in BF16.
+  - With the real file the slice sits at about 91% of the planner's 85% budget.
+  - Drop to 16 users for more headroom (87% with the real file).
+- **Prefix caching** for the linear-attention layers is still experimental in vLLM.
 
-## Shortlist
+## The RAG models
 
-**Columns:**
-- **Tool use (AA τ²-Telecom):** Artificial Analysis scores, thinking off / on where both exist.
-- **Hallucination:** Vectara HHEM-2.3 hallucination rate. Lower is better.
-- **First token:** Headroom engine, 8K prompt, FP8 (MXFP4 for gpt-oss), on one H100 / on L40S.
-- **Cells marked "not in the catalog" or "not listed":** not measured.
+**How these were ranked:**
+- Embedding scores were computed from the official [mteb/results](https://huggingface.co/datasets/mteb/results) data. The method reproduces Qwen3-Embedding-0.6B's card (MMTEB v2 retrieval 64.65 vs 64.64).
+- "MMTEB-13" drops the five retrieval tasks that several models trained on (SpartQA, TempReasonL1, WinoGrande, Statcan, MIRACL).
+- Arabic and French scores are the per-language parts of MMTEB tasks.
+- Only commercially usable licenses count.
 
-| Model | Active / total | License | Tool use (AA τ²-Telecom) | Vendor tool scores | Hallucination (Vectara) | Long context (AA LCR) | First token, H100 / L40S | Thinking off? |
-|---|---|---|---|---|---|---|---|---|
-| **Qwen3.6-35B-A3B** | 3B / 36B | Apache-2.0 | 85 / 95 | TAU3 67.2, MCP-Atlas 62.8 | not listed (3.5: 10.5%) | 64 / 72 | 0.11 s / 0.37 s | yes |
-| Qwen3.5-35B-A3B | 3B / 36B | Apache-2.0 | 86 / 89 | BFCL-V4 67.3, τ² 81.2 | 10.5% | 63 / 72 | 0.11 s / 0.37 s | yes |
-| Gemma 4 26B-A4B | 3.8B / 26B | Apache-2.0 | 44 (thinking on) | τ² 68.2 | **5.2%** | 66 | 0.11 s / 0.25 s | off by default |
-| gpt-oss-20b | 3.6B / 21B | Apache-2.0 | 50 (low) / 60 (high) | τ-bench retail 35–55 | not listed (120b: 14.2%) | 31 / 35 | 0.14 s / 0.32 s | no (low effort only) |
-| Qwen3.5-9B | 9.7B dense | Apache-2.0 | 85 / 87 | BFCL-V4 66.1, τ² 79.1 | not listed | 46 / 70 | 0.19 s / 0.47 s | yes |
-| Granite 4.2 30B / 8B | dense | Apache-2.0 | — | τ³ 62.0 / 58.1, BFCL v4 61.4 / 52.4 | not listed (4.0-H Small: 5.2%) | RULER 128K 81.4 / 71.4 | not in the catalog | yes |
-| Nemotron 3.5 Lightning | 3B / 32B | OpenMDW-1.1 | — (τ³-Banking 9) | Terminal-Bench 2.1 24.6 | not listed (3 Nano: 9.6%) | 60 | 0.10 s / 0.30 s | yes |
-| GLM-4.7-Flash | 3.9B / 31B | MIT | 92 / 99 | τ² 79.5 | 9.3% (declines 8.4%) | 20 / 42 | 0.13 s / 0.38 s | yes |
-| Gemma 4 31B (old default) | 31B dense | Apache-2.0 | 60 (thinking on) | τ² 76.9 | 7.4% | 70 | 0.63 s / 1.55 s | off by default |
+**Embedding.** Qwen3-Embedding-0.6B is the default. pplx-embed v1 0.6B (added to the catalog) is the pick for Arabic or French corpora.
 
-**When to pick something else:**
-- **Gemma 4 26B-A4B** when grounded answers matter most. It has the lowest hallucination rate of the small fast models, thinking is off by default, and it fits on one L40S.
-  - Its tool calling is weaker.
-  - Its vLLM tool path has open bugs: named `tool_choice` is ignored, and there's no strict tool-call format.
-- **gpt-oss-20b** for the smallest footprint and lowest cost: 16 GB in MXFP4, and $0.66 per 1M tokens on one H100 in Headroom.
-  - Reasoning can't be switched off.
-  - Long-context scores are weak.
-- **Qwen3.5-9B** for one small GPU. It has strong tool scores for its size but no official quantized checkpoint.
-- **Granite 4.2** when Arabic and French must be officially supported. It's the only one here that names both, and it ships the widest set of quantized checkpoints. It's dense, so it costs more per token. It isn't in Headroom's catalog yet.
+| Model | Params | License | MMTEB retrieval (18 / 13 tasks) | English MTEB v2 retrieval | Arabic MLQA / MIRACL | French MIRACL |
+|---|---|---|---|---|---|---|
+| **Qwen3-Embedding-0.6B** | 0.6B | Apache-2.0 | 64.7 / **77.4** | **61.8** | 58.3 / 70.5 | 55.0 |
+| pplx-embed v1 0.6B | 0.6B | MIT | **65.4** / 75.8 | partial | **67.0 / 77.9** | **59.9** |
+| jina-embeddings-v5-text-small | 0.6B | CC-BY-NC-4.0 | 64.9 / 75.7 | 60.1 | 66.4 / 74.8 | 58.6 |
+| BGE-M3 (old default) | 0.57B | MIT | 54.6 / 64.7 | partial | 62.9 / 78.9 | 59.4 |
 
-**Not recommended:**
-- **Nemotron 3.5 Lightning:** the fastest on hosted APIs, but it has weak agent scores and no Arabic.
-- **GLM-4.7-Flash:**
-  - BF16 only.
-  - Tool calls can be silently dropped when `response_format` is set.
-  - About 15 s first token on hosted APIs.
-- **Ministral 3:** 19–22% hallucination and τ² 27.
-- **Mistral Small 4:** 119B total parameters.
-- **Kimi-Linear:** no usable agent results.
+Higher scores from microsoft/harrier-oss-v1-0.6b and nvidia/Nemotron-3-Embed-1B come from tasks they were trained on.
+
+**Reranker.** BGE Reranker v2 M3 stays the default.
+
+| Model | Params | License | MIRACL Arabic / French | Same-language ranking (XQuAD nDCG@1) | Notes |
+|---|---|---|---|---|---|
+| **BGE Reranker v2 M3** | 0.57B | Apache-2.0 | **79.2** / 58.7 | **84.7** | TEI, Infinity, vLLM. MIRACL is partly in its training data |
+| Qwen3-Reranker-0.6B | 0.6B | Apache-2.0 | 76.5 / 55.7 | 61.7 | Better for English and long documents (32K context) |
+| jina-reranker-v3.5 | 0.6B | **CC-BY-NC-4.0** | — | — | Most accurate (BEIR 63.2), but not for commercial use without a license |
+
+Arabic, French and XQuAD figures are from the third-party evaluation on nlpai-lab/LAMAR-600m's card. To try next: LAMAR-600m (MIT, same architecture as BGE, better French; self-reported).
+
+**Document parser.** It is not in the default plan, because parsing runs at ingestion and doesn't fit next to the LLM on half an H100. With OvisOCR3 the slice reaches 97%. The **"Agentic RAG + parsing"** and **"Arabic / French RAG"** presets add OvisOCR3 (added to the catalog). Give it a slice of its own, or a whole GPU, while you ingest.
+
+| Model | Params | License | OmniDocBench v1.6 | MDPBench overall / Arabic / French |
+|---|---|---|---|---|
+| **OvisOCR3** | 0.85B | Apache-2.0 | **96.74** | **88.8 / 93.2** / 79.6 |
+| PaddleOCR-VL-1.6 | 0.96B | Apache-2.0 | 96.34 | 78.9 / 76.2 / 78.6 |
+| MinerU2.5-Pro | 1.16B | Apache-2.0 | 95.75 | 71.0 / 56.6 / 67.4 |
+| GLM-OCR | 1.33B | MIT | 95.22 | 67.3 / 21.7 / 76.2 |
+
+OvisOCR3's card pins vLLM 0.22.1. PaddleOCR-VL-1.6 has an official vLLM recipe, if that matters more.
 
 ## Caveats
 
-- **Most leaderboards are stale.** BFCL (data from April 2026), Galileo's agent leaderboard and the official τ²-bench board include none of the 2026 models above. Vendor scores use different test setups (τ² vs τ³, BFCL v3 vs v4, custom prompts), so compare them within a vendor rather than across vendors.
-- **Hosted-API first-token times are not your GPU's.** Artificial Analysis measures them on hosted APIs, where queueing and network dominate; that's why it shows about 3 s for the Qwen models. The Headroom numbers above are for your own GPUs.
-- **Thinking mode changes everything.** It delays the first visible word by the length of the reasoning. Measure the mode you'll ship.
+- **Every speed, first-word time and memory figure here is computed by Headroom's engine, not measured on a MIG slice.**
+- **Leaderboards disagree.** BFCL's public data stops at late-2025 models. Vectara doesn't list Qwen3.6, Qwen3.8 or Inkling. AA replaced τ²-Telecom with τ³-Banking for new models.
+- **Thinking mode delays the first visible word** by the length of the reasoning. Measure the mode you'll ship.
+- **Arabic:** MTEB has no Arabic benchmark of its own. Test your own documents.
 
 ## Sources
 
-Read 27 November 2026. Web search was unavailable, so pages and raw data were fetched directly.
+Read 28 November 2026. Web search was unavailable, so pages and raw data were fetched directly.
 
-**Model cards** (Hugging Face):
-- [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) · [Qwen/Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) · [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)
-- [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it) · [openai/gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b) (and [arXiv 2508.10925](https://arxiv.org/abs/2508.10925))
-- [ibm-granite/granite-4.2-30b](https://huggingface.co/ibm-granite/granite-4.2-30b) · [nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16) · [zai-org/GLM-4.7-Flash](https://huggingface.co/zai-org/GLM-4.7-Flash)
+**Models:**
+- Qwen: [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), [nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4), [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), [RedHatAI/Qwen3.8-27B-INT4](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4), [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)
+- Other LLMs: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), [Nanbeige/Nanbeige4.3-33B](https://huggingface.co/Nanbeige/Nanbeige4.3-33B), [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it), [openai/gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b)
+- Embedding: [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B), [perplexity-ai/pplx-embed-v1-0.6b](https://huggingface.co/perplexity-ai/pplx-embed-v1-0.6b)
+- Rerankers: [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3), [Qwen/Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B), [nlpai-lab/LAMAR-600m](https://huggingface.co/nlpai-lab/LAMAR-600m), [jinaai/jina-reranker-v3.5](https://huggingface.co/jinaai/jina-reranker-v3.5)
+- Parsers: [ATH-MaaS/OvisOCR3](https://huggingface.co/ATH-MaaS/OvisOCR3), [PaddlePaddle/PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6)
 
-**Leaderboards:**
+**Benchmarks:**
 - [Artificial Analysis](https://artificialanalysis.ai/leaderboards/models)
-- [Vectara hallucination leaderboard](https://github.com/vectara/hallucination-leaderboard) (updated 24 November 2026)
-- [BFCL](https://gorilla.cs.berkeley.edu/leaderboard.html)
-- [τ²-bench](https://github.com/sierra-research/tau2-bench)
-- [Galileo agent leaderboard](https://huggingface.co/spaces/galileo-ai/agent-leaderboard)
+- [mteb/results](https://huggingface.co/datasets/mteb/results)
+- [OmniDocBench](https://github.com/opendatalab/OmniDocBench) (updated 23 November 2026)
+- [MDPBench leaderboard](https://huggingface.co/spaces/Delores-Lin/MDPBench-leaderboard)
+- [Vectara hallucination leaderboard](https://github.com/vectara/hallucination-leaderboard)
 
 **Serving:**
-- [vLLM tool calling](https://docs.vllm.ai/en/latest/features/tool_calling.html) (v0.34.0)
-- [vLLM recipes](https://github.com/vllm-project/recipes)
-- [SGLang cookbook](https://github.com/sgl-project/sglang/tree/main/docs/cookbook)
-- Known issues: vLLM #50477 and #66430 (Gemma 4 tools), SGLang #42269 and #47167 (GLM tools with `response_format`)
+- [vLLM recipes](https://recipes.vllm.ai)
+- vLLM issues #69190 (Qwen3.8 INT4 tool calls), #69046 and #70298 (Inkling-2-Mini), #57680 (Qwen3.6 FP8 decode speed)
+- [NVIDIA MIG profiles](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-mig-profiles.html)

@@ -822,7 +822,8 @@ export function autoEngine(wq: string | undefined, g: Gpu | null | undefined, ex
   const q: Partial<WeightFormat> = WQ[wq as string] || {};
   if (g && g.vendor === "Apple") return "mlx";
   if (q.gguf) return "llamacpp";
-  if (wq === "nvfp4") return "trtllm";
+  // TensorRT-LLM runs NVFP4 on Blackwell's FP4 tensor cores; on Hopper and older, vLLM serves it (4-bit Marlin kernels)
+  if (wq === "nvfp4") return !g || g.fp4 ? "trtllm" : "vllm";
   return "vllm";
 }
 

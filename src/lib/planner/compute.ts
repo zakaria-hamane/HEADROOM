@@ -26,13 +26,17 @@ import type { PlanSummary } from "@/db/schema";
 import { GPU_COUNTS, READ_TPS, USERS_STEPS, type PlannerState } from "./defaults";
 import { currentGpu, currentModel } from "./state";
 
-/** A plan on MIG slices: `slices` model copies on `profile`, the RAG & agent models on their own slice, `gpus` physical GPUs. */
+/** A plan on MIG slices: `slices` model copies on `profile`; the RAG & agent models either share the LLM's slice
+    (`shared`) or get their own (`rag`, or a whole GPU when ragShare is 1); `gpus` physical GPUs. */
 export interface MigPlan {
   profile: MigProfile;
   slices: number;
+  shared: boolean;
   rag: MigProfile | null;
   ragShare: number;
   gpus: number;
+  /** GPUs' worth of slices (0.5 for one half-GPU slice) */
+  used: number;
   whole: Gpu;
 }
 
@@ -110,10 +114,18 @@ export function migSetup(state: PlannerState): { g: Gpu; p: MigProfile } | null 
   return p ? { g, p } : null;
 }
 
-/** Engine input for n model copies, one per MIG slice (no tensor parallelism across slices). */
-function migSettings(state: PlannerState, p: MigProfile, n: number): EngineSettings {
-  const s = inferenceSettings(state, 0);
+/** Engine input for n model copies, one per MIG slice (no tensor parallelism across slices). `ragMem`: RAG & agent
+    models' GPU memory kept free in each slice when they share the LLM's slice (exact for one slice, cautious for more). */
+function migSettings(state: PlannerState, p: MigProfile, n: number, ragMem = 0): EngineSettings {
+  const s = inferenceSettings(state, ragMem);
   return { ...s, hw: "cluster", nodes: 1, perNode: n, tp: 1, pp: 1, price: state.price != null ? state.price * sliceShare(p) : null };
+}
+
+/** GPU memory the RAG & agent models take inside the LLM's slice (0 when they have a slice of their own). */
+function migSharedRagMem(state: PlannerState, g: Gpu, p: MigProfile): number {
+  if (state.migRag !== "shared") return 0;
+  const sg = sliceGpu(g, p);
+  return stack(state.stack, COMPANION_INDEX, sg, stackCtx(state, sg, 1)).gpuMem;
 }
 
 const MAX_SLICES = 64;
@@ -121,13 +133,18 @@ const MAX_SLICES = 64;
 function runMig(state: PlannerState, g: Gpu, p: MigProfile): InfRun {
   const m = currentModel(state),
     sg = sliceGpu(g, p);
-  // The RAG & agent models get the smallest slice that holds them, so they don't take memory from every model copy.
-  const first = stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, 1));
+  const shared = state.migRag === "shared";
+  // Own slice: the RAG & agent models get the smallest slice that holds them, so they don't take memory from every
+  // model copy. Shared: they run next to the LLM in its slice.
+  const first = shared
+    ? stack(state.stack, COMPANION_INDEX, sg, stackCtx(state, sg, 1))
+    : stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, 1));
+  const ragMem = shared ? first.gpuMem : 0;
   const usable = state.usable || 0.9;
-  const ragSlice = first.gpuMem > 0 ? smallestSlice(g, first.gpuMem, usable) : null;
-  const ragShare = first.gpuMem > 0 ? (ragSlice ? sliceShare(ragSlice) : 1) : 0;
-  const ragGpu = ragSlice ? sliceGpu(g, ragSlice) : g;
-  const run = (n: number) => inference(migSettings(state, p, n), sg, m);
+  const ragSlice = !shared && first.gpuMem > 0 ? smallestSlice(g, first.gpuMem, usable) : null;
+  const ragShare = !shared && first.gpuMem > 0 ? (ragSlice ? sliceShare(ragSlice) : 1) : 0;
+  const ragGpu = shared ? sg : ragSlice ? sliceGpu(g, ragSlice) : g;
+  const run = (n: number) => inference(migSettings(state, p, n, ragMem), sg, m);
   let fitN: number | null = null;
   for (let n = 1; n <= MAX_SLICES; n++)
     if (run(n).fits) {
@@ -150,11 +167,12 @@ function runMig(state: PlannerState, g: Gpu, p: MigProfile): InfRun {
   // physical GPUs: slices must fit in both the 8 memory slices and the 7 compute slices of each GPU
   const memUse = n * p.mem + (ragSlice ? ragSlice.mem : ragShare),
     smUse = n * p.sm + (ragSlice ? ragSlice.sm : ragShare);
-  const gpus = Math.ceil(Math.max(memUse, smUse) - 1e-9);
+  const used = Math.max(memUse, smUse),
+    gpus = Math.ceil(used - 1e-9);
   const llmLoad = R.reqPerSec > 0 ? st.qps / R.reqPerSec : Infinity;
-  if (!ragSlice && first.gpuMem > 0)
+  if (!shared && !ragSlice && first.gpuMem > 0)
     R.warn.push("The RAG & agent models don't fit in one slice of this GPU: they get a whole GPU of their own (counted).");
-  return Object.assign(R, { fitN, st, llmLoad, mig: { profile: p, slices: n, rag: ragSlice, ragShare, gpus, whole: g } });
+  return Object.assign(R, { fitN, st, llmLoad, mig: { profile: p, slices: n, shared: shared && first.gpuMem > 0, rag: ragSlice, ragShare, gpus, used, whole: g } });
 }
 
 export function runInference(state: PlannerState): InfRun {
@@ -285,7 +303,7 @@ function usersRunner(state: PlannerState, gpus: number): (users: number) => Infe
   const mig = migSetup(state);
   if (mig) {
     const sg = sliceGpu(mig.g, mig.p),
-      base = migSettings(state, mig.p, gpus);
+      base = migSettings(state, mig.p, gpus, migSharedRagMem(state, mig.g, mig.p));
     return (users) => inference({ ...base, users }, sg, m);
   }
   const st = stack(state.stack, COMPANION_INDEX, g, stackCtx(state, g, 1));

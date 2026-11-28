@@ -1,9 +1,11 @@
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { COMPANION_INDEX } from "@/lib/catalog";
+import { autoEngine } from "@/lib/engine";
 import { defaultState, PRESETS, presetStack, READ_TPS, type PlannerState } from "@/lib/planner/defaults";
 import { colibriFewerGpus, compareInference, fitExpertShare, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
 import { currentGpu, currentModel, decodeSetup, encodeSetup, sanitizeState, setPath } from "@/lib/planner/state";
+import { templateState } from "@/lib/planner/templates";
 
 const require = createRequire(import.meta.url);
 const original = require("./fixtures/original-engine.cjs");
@@ -15,13 +17,16 @@ const forOriginal = (m: ReturnType<typeof currentModel>) => (m.tied || m.embedPa
 function originalRunInf(state: PlannerState) {
   const g = currentGpu(state),
     m = forOriginal(currentModel(state));
-  const E = original.ENGINES[state.engine === "auto" ? original.autoEngine(state.wq, g) : state.engine] || original.ENGINES.vllm;
+  // the runtime "auto" picks changed for NVFP4 without FP4 tensor cores (tests/engine.parity.test.ts, difference 4)
+  const engKey = state.engine === "auto" ? autoEngine(state.wq, g) : state.engine;
+  const E = original.ENGINES[engKey] || original.ENGINES.vllm;
   const ctx = (G?: number) => ({
     users: state.users, qpm: state.qpm, searchMs: state.searchMs, eta: state.eta != null ? state.eta : E.eta,
     cpuTflops: state.cpuTflops, ramBw: (original.HOSTS[state.host] || {}).bw, G: G || 1,
   });
   let ST = original.stack(state.stack, COMPANION_INDEX, g, ctx(1));
   const s = JSON.parse(JSON.stringify(state));
+  s.engine = engKey;
   s.offload = state.offload;
   s.other = (+state.other || 0) + ST.gpuMem;
   delete s.stack;
@@ -41,13 +46,24 @@ function originalRunInf(state: PlannerState) {
 }
 
 describe("planner state", () => {
-  it("defaults: the team-assistant plan", () => {
+  it("defaults: agentic RAG on half an H100", () => {
     const s = defaultState();
     expect(s.modelId).toBe("qwen3.6-35b-a3b");
-    expect(s.gpuId).toBe("l40s");
-    expect(s.stack.map((x) => x.id)).toEqual(["bge-m3", "bge-reranker-v2-m3", "granite-docling-258m"]);
-    expect(s.users).toBe(50);
+    expect(s.wq).toBe("nvfp4");
+    expect([s.gpuId, s.mig, s.migRag]).toEqual(["h100-sxm", "3g.40gb", "shared"]);
+    expect(s.stack.map((x) => x.id)).toEqual(["qwen3-embedding-0.6b", "bge-reranker-v2-m3"]);
+    expect(s.users).toBe(25);
     expect(s.seq).toBe(8192);
+    // the old default stays one click away
+    const l40s = templateState("team-assistant")!;
+    expect([l40s.gpuId, l40s.wq, l40s.mig, l40s.users]).toEqual(["l40s", "fp8", "", 50]);
+    expect(l40s.stack.map((x) => x.id)).toEqual(["bge-m3", "bge-reranker-v2-m3", "granite-docling-258m"]);
+  });
+
+  it("plans saved before the RAG-in-slice choice keep the RAG models on a slice of their own", () => {
+    expect(sanitizeState({ gpuId: "h100-sxm", mig: "3g.40gb" }).migRag).toBe("own");
+    expect(sanitizeState({ migRag: "shared" }).migRag).toBe("shared");
+    expect(sanitizeState({ migRag: "elsewhere" }).migRag).toBe("own");
   });
 
   it("sanitizes untrusted input", () => {
@@ -62,9 +78,9 @@ describe("planner state", () => {
       stack: [{ id: "bge-m3", prec: "int8", place: "cpu", qTok: 32, junk: "x" }, { id: "unknown" }, 5],
       custom: { name: "Mine", params: 7, layers: Infinity, nested: { deep: { deeper: 1 } } },
     });
-    expect(s.users).toBe(50);
+    expect(s.users).toBe(25); // the default
     expect(s.seq).toBe(16384);
-    expect(s.wq).toBe("fp8");
+    expect(s.wq).toBe("nvfp4");
     expect(s.modelId).toBe("qwen3.6-35b-a3b");
     expect(s.gpuId).toBe("h100-sxm");
     expect(s.offload).toMatchObject({ on: true, target: "ram", layers: 4 });
@@ -99,13 +115,13 @@ describe("planner runs", () => {
     { modelId: "llama-3.3-70b", gpuId: "h100-sxm", wq: "fp8", users: 64, seq: 32768 },
     { modelId: "deepseek-v3", gpuId: "b200", wq: "fp8", hw: "cluster", nodes: 2, perNode: 8, tp: 8, pp: 2 },
     { modelId: "qwen3-8b", gpuId: "rtx-4090", wq: "q4_k_m", kvq: "q8_0", users: 4, autoN: false, n: 2 },
-    { modelId: "gpt-oss-120b", gpuId: "m4-max", wq: "mxfp4", users: 1, stack: presetStack(PRESETS[4].ids) },
+    { modelId: "gpt-oss-120b", gpuId: "m4-max", wq: "mxfp4", users: 1, stack: presetStack(PRESETS.find((p) => p.id === "voice")!.ids) },
     { modelId: "llama-3.1-405b", gpuId: "l40s", offload: { on: true, by: "pct", layers: 0, pct: 40, kv: true, target: "ram", exec: "cpu", experts: false, cacheGB: 32 } },
   ];
 
   it("runInference() sizes memory, GPUs and the stack like the original runInf()", () => {
     for (const v of variants) {
-      const state = { ...defaultState(), ...v };
+      const state = { ...defaultState(), mig: "", ...v };
       const mine = runInference(state);
       const ref = originalRunInf(state);
       expect(mine.fitN).toBe(ref.fitN);
@@ -125,11 +141,14 @@ describe("planner runs", () => {
     expect(r.ratio).toBeLessThan(0.9);
     expect(r.speed).toBeGreaterThan(READ_TPS);
     expect(r.llmLoad).toBeLessThan(1);
-    expect(r.ttftK + r.st.retrieval).toBeLessThan(3);
+    expect(r.ttftK + r.st.retrieval).toBeLessThan(1);
+    // everything, RAG models included, in one half-GPU slice
+    expect(r.mig).toMatchObject({ slices: 1, shared: true, rag: null, gpus: 1, used: 0.5 });
+    expect(r.engine).toBe("vllm"); // NVFP4 on Hopper runs in vLLM, not TensorRT-LLM
   });
 
   it("auto GPU count picks the smallest count that fits", () => {
-    const r = runInference({ ...defaultState(), modelId: "llama-3.3-70b", gpuId: "h100-sxm", wq: "bf16", users: 16 });
+    const r = runInference({ ...defaultState(), mig: "", modelId: "llama-3.3-70b", gpuId: "h100-sxm", wq: "bf16", users: 16 });
     expect(r.fits).toBe(true);
     expect(r.fitN).toBe(r.T.G);
     expect([2, 4, 8, 16]).toContain(r.T.G);
@@ -165,14 +184,14 @@ describe("colibri toggle (offload card)", () => {
   // What the switch does: keep the plan's GPUs, move only the experts that don't fit on them.
   const toggleOn = (s: PlannerState) => {
     const G = runInference(s).T.G;
-    return { ...s, offload: { ...s.offload, on: true, experts: true, by: "pct" as const, kv: false, pct: fitExpertShare(s, G) } };
+    return { ...s, autoN: false, n: G, offload: { ...s.offload, on: true, experts: true, by: "pct" as const, kv: false, pct: fitExpertShare(s, G) } };
   };
   const plans: Partial<PlannerState>[] = [
     {},
     { modelId: "qwen3.6-35b-a3b", gpuId: "rtx-5080", wq: "q4_k_m", kvq: "fp16", users: 1, stack: [], host: "desktop" },
     { modelId: "qwen3.6-35b-a3b", gpuId: "rtx-5080", wq: "q4_k_m", kvq: "fp16", users: 1, stack: [], host: "desktop", autoN: false, n: 1 },
     { modelId: "gpt-oss-120b", gpuId: "rtx-5090", wq: "mxfp4", kvq: "fp16", users: 1, stack: [], host: "desktop" },
-    { modelId: "deepseek-v4-flash", gpuId: "h100-sxm", wq: "fp8", users: 20, stack: [] },
+    { modelId: "deepseek-v4-flash", gpuId: "h100-sxm", mig: "", wq: "fp8", users: 20, stack: [] },
   ];
 
   it("keeps the GPU count and never uses more GPU memory", () => {

@@ -87,6 +87,8 @@ export function sanitizeState(input: unknown): PlannerState {
   if (!NETS[s.net]) s.net = DEFAULT_STATE.net;
   if (!HOSTS[s.host]) s.host = DEFAULT_STATE.host;
   if (!OPTIM[s.optim]) s.optim = DEFAULT_STATE.optim;
+  // plans saved before this choice existed gave the RAG & agent models a slice of their own
+  s.migRag = oneOf(input.migRag as string, ["shared", "own"], "own");
   s.kvMode = oneOf(s.kvMode, ["conservative", "exact"], "conservative");
   s.prec = oneOf(s.prec, ["auto", "fp16", "eight", "four"], "auto");
   // Plans and links saved before "auto" existed carry the old default "fp16": give them the new default.

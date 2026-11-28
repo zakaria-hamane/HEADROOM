@@ -24,15 +24,20 @@ export function OffloadCard() {
   const tiersOn = o.on && o.experts && moe;
   const t = r?.expertTier;
   const G = r?.T.G ?? 1;
-  const gpuName = `${G}× ${gpuLabel(gpu)}`;
+  // on MIG the plan counts slices, not GPUs
+  const unit = r?.mig ? `MIG ${r.mig.profile.name}` : gpuLabel(gpu);
+  const gpuName = `${G}× ${unit}`;
 
   // Turning colibri on keeps the GPUs the plan uses and moves only the experts that don't fit on them (none when the
   // model already fits). Fewer GPUs is offered below, with its speed, never applied silently. Off: no offloading.
   const toggleTiers = (v: boolean) => {
     if (!r) return;
     if (!v) return patch({ offload: { ...o, on: false, experts: false } });
-    // colibri keeps the KV cache on the card
-    patch({ offload: { ...o, on: true, experts: true, by: "pct", kv: false, pct: fitExpertShare(state, r.T.G) } });
+    // colibri keeps the KV cache on the card; the count is pinned so "Auto" can't trade GPUs for the moved experts
+    patch({
+      ...(state.autoN ? { autoN: false, n: r.T.G } : {}),
+      offload: { ...o, on: true, experts: true, by: "pct", kv: false, pct: fitExpertShare(state, r.T.G) },
+    });
   };
   const fitHere = () => r && patch({ offload: { ...o, by: "pct", kv: false, pct: fitExpertShare(state, r.T.G) } });
   const fewer = React.useMemo(() => (tiersOn && r && r.T.G > 1 ? colibriFewerGpus(state, r.T.G) : null), [state, tiersOn, r]);
@@ -54,7 +59,7 @@ export function OffloadCard() {
             <div className="mt-2.5 grid gap-2 rounded-xl border border-line bg-panel-2 px-3.5 py-3 text-xs text-muted">
               {r.W_off < 0.01 ? (
                 <p>
-                  Everything fits on {gpuName}, so colibri keeps every expert on the GPU{G > 1 ? "s" : ""} and nothing slows down. Move
+                  Everything fits on {gpuName}, so colibri keeps every expert on the {r.mig ? "slice" : "GPU"}{G > 1 ? "s" : ""} and nothing slows down. Move
                   experts with the slider below, or use fewer GPUs.
                 </p>
               ) : (
@@ -77,11 +82,11 @@ export function OffloadCard() {
               {fewer ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <span>
-                    Or run on {fewer.n}× {gpuLabel(gpu)} instead of {G}: {fewer.pct}% of the experts in RAM, {spd(fewer.r.speed)} tok/s per
+                    Or run on {fewer.n}× {unit} instead of {G}: {fewer.pct}% of the experts in RAM, {spd(fewer.r.speed)} tok/s per
                     user (now {spd(r.speed)}).
                   </span>
                   <Button size="sm" onClick={() => patch({ autoN: false, n: fewer.n, offload: { ...o, by: "pct", kv: false, pct: fewer.pct } })}>
-                    Use {fewer.n} GPU{fewer.n > 1 ? "s" : ""}
+                    Use {fewer.n} {r.mig ? "slice" : "GPU"}{fewer.n > 1 ? "s" : ""}
                   </Button>
                 </div>
               ) : null}
