@@ -293,6 +293,26 @@ These rows are in `tests/engine.calibration.test.ts`.
 - Nemotron's experts have two matrices, not three, so the engine's expert count doesn't fit them. Its NVFP4 build stays 6% low (was 13%).
 - vLLM loads the MTP layer only when MTP speculative decoding is on, and can skip the vision encoder for text-only serving. The planner counts the file, so memory is slightly conservative without them.
 
+## Lookup tables in host RAM (n-gram and Engram memory, 7 Dec 2026)
+
+Some new models store large lookup-only tables next to their weights:
+- Qwen4-35B-A3B: 20.5B of n-gram embeddings.
+- Qwen3.8-Flash-Next: 51B of n-gram embeddings.
+- DeepSeek V4.1 Flash: 196.6B of Engram memory.
+
+A token reads only a few rows of these tables. vLLM keeps them in host RAM: by default for the Qwen models, and with `--engram-config cpu_offload` in DeepSeek's recipe.
+
+The catalog's `hostParams` field holds their size. The engine:
+- leaves the tables out of GPU memory and weight reads;
+- adds them to the server's RAM, at the weights' format but at least 8-bit, since the 4-bit builds keep them in FP8;
+- shows them as "N-gram tables in RAM".
+
+Counting them on the GPU overstated Qwen4-35B-A3B's FP8 weights by 19 GB (vLLM's recipe measures 39.7 GB on the GPU plus a 20.5 GB table in host RAM).
+
+The 26 models added on 7 December 2026 have `encoderParams` and `mtpParams` read from their checkpoints' tensor headers, as above. Two are left empty:
+- Apertus 1.5 (70B and 8B): the repositories are gated.
+- LongCat-2.5: its MTP module holds about 135B of n-gram lookup tables. Where runtimes keep those isn't documented yet, so they count as ordinary weights, as before.
+
 ## Method and caveats
 
 - Four research passes covered:

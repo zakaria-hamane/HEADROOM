@@ -23,7 +23,7 @@ export async function generateMetadata({ params }: PageProps<"/models/[id]">): P
   if (!m) return { title: "Model not found" };
   return {
     title: `${m.name} GPU requirements`,
-    description: `${m.name} (${fmtP(m.params)} parameters) needs ${gb(weightsAt(m, "bf16"))} at BF16, ${gb(weightsAt(m, "fp8"))} at FP8 and ${gb(weightsAt(m, "awq"))} at 4-bit, plus KV cache. See which GPUs it fits on.`,
+    description: `${m.name} (${fmtP(m.params)} parameters) needs ${gb(weightsAt(m, "bf16"))} at BF16, ${gb(weightsAt(m, "fp8"))} at FP8 and ${gb(weightsAt(m, "awq"))} at 4-bit${m.hostParams ? ` on the GPU (its ${fmtP(m.hostParams)} of n-gram tables stay in RAM)` : ""}, plus KV cache. See which GPUs it fits on.`,
   };
 }
 
@@ -61,6 +61,7 @@ async function ModelDetail({ params }: { params: PageProps<"/models/[id]">["para
           <h1 className="mt-2 font-display text-[40px] leading-none font-bold tracking-[0.02em] uppercase">{m.name}</h1>
           <p className="mt-2 text-[14px] text-muted">
             {m.family} · released {m.released} · {fmtP(m.params)} parameters{m.moe ? ` (${fmtP(m.activeParams || m.params)} active per token)` : ""}
+            {m.hostParams ? ` · ${fmtP(m.hostParams)} of them are n-gram lookup tables the runtime keeps in RAM, so the GPU sizes below leave them out` : ""}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">

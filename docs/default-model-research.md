@@ -1,10 +1,10 @@
-# Choosing Headroom's default plan (November 2026)
+# Choosing Headroom's default plan (November 2026, LLM updated December 2026)
 
 **Goal:** the smallest, most accurate LLM and agentic RAG models that run smoothly on **half an H100** with a fast first token.
 
 **Pick: everything on one MIG 3g.40gb slice of an H100.**
 
-- **LLM:** Qwen3.6-35B-A3B in NVIDIA's NVFP4 build ([nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4)), served by vLLM with thinking off.
+- **LLM:** Qwen4-35B-A3B at 4-bit (NVFP4), served by vLLM with thinking off. Its 20.5B n-gram table stays in the server's RAM. It replaced Qwen3.6-35B-A3B on 7 December 2026: see the next section.
 - **Embedding:** Qwen3-Embedding-0.6B.
 - **Reranker:** BGE Reranker v2 M3.
 - The embedding model and the reranker run inside the LLM's slice.
@@ -15,13 +15,39 @@ The default plan, as Headroom computes it:
 |---|---|
 | Users | 16 asking at once |
 | Context | 8K tokens per conversation |
-| Memory | 87% of the slice (29.6 of 34.0 GB usable) |
-| Speed | 76 tok/s per user |
+| Memory | 88% of the slice (30.0 of 34.0 GB usable), plus 19.1 GB of n-gram table in the server's RAM |
+| Speed | 74 tok/s per user |
 | Question to first word | 0.36 s, retrieval included |
 | LLM load | 12% busy |
-| Cost | $0.80 per 1M tokens ($2.03/h: half an H100) |
+| Cost | $0.83 per 1M tokens ($2.03/h: half an H100) |
 
-The default was 25 users until Headroom counted NVIDIA's real file (21.8 GB, not 20.2 GB). That took 25 users to 91% of the slice, past the planner's 90% limit for a default plan, so the default is now 16.
+The default was 25 users until Headroom counted the layers 4-bit builds keep at higher precision (28 Nov 2026: NVIDIA's Qwen3.6 file is 21.8 GB, not 20.2 GB). That took 25 users past the planner's 90% limit for a default plan (91% with Qwen3.6, 92% with Qwen4), so the default is now 16.
+
+## December 2026: Qwen4-35B-A3B replaces Qwen3.6-35B-A3B
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) came out on 3 December 2026 under Apache-2.0. It is the first open model of the Qwen4 series.
+
+**Why it is the new default:**
+- **More accurate.** Artificial Analysis gives it an Intelligence Index of 25, first of 17 open models between 4B and 40B (median 11; scored at `xhigh` reasoning). Qwen says it is "comparable to the much larger Qwen 3.8 Flash Next" (AA 28).
+- **Same shape and speed.** It keeps Qwen3.6's 40 layers, 256 experts, 3B active parameters and 3:1 linear-to-attention layout. On the default plan it gives 74 tok/s per user and a 0.27 s LLM first word, against 76 tok/s and 0.27 s for Qwen3.6.
+- **Longer context and sparse attention.** The attention layers are now Qwen Sparse Attention: each token reads up to 2,048 chosen tokens. This allows a 1M-token context natively.
+- **The extra 20.5B parameters don't need the GPU.** The 57B checkpoint adds a 20.5B n-gram embedding table, which a token reads only a few rows of. vLLM keeps it in host RAM by default: 20.5 GB in FP8, 41 GB in BF16. Headroom now counts such tables in the server's RAM, not on the GPU (catalog field `hostParams`).
+
+**Watch:**
+- **No official 4-bit build yet.** Qwen publishes BF16 and FP8. The FP8 build is 39.7 GB on the GPU, so it needs a whole H100.
+  - The best-documented 4-bit build is [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4). It was made with NVIDIA Model Optimizer and matches BF16 on AIME 2025 (88.3%) and GSM8K (98.5 vs 99.0%).
+  - It is validated only on Blackwell with SGLang. On H100, vLLM runs NVFP4 experts through Marlin kernels, as it did for Qwen3.6.
+  - INT4 W4A16 builds (AWQ, GPTQ, AutoRound) are the other Hopper route. None publish accuracy yet.
+- **The community files differ from Headroom's count.** Headroom counts Qwen4's NVFP4 weights the way NVIDIA builds its hybrid models: feed-forward and LM head in NVFP4, attention and DeltaNet in FP8, vision encoder and MTP layer in BF16. That is 22.2 GiB. The community builds keep the DeltaNet and attention layers and the shared experts in BF16. The GPU part of each file, and the slice at 16 users:
+  - RadixArk NVFP4: 26.4 GB (24.6 GiB), about 95% of the planner's budget (99% at 25 users).
+  - Most INT4 W4A16 builds: about 25 GB (23.3 GiB), about 92%.
+  - Leanest AutoRound W4A16 build: 21.8 GB (20.3 GiB), about 83%.
+  - Cutting users barely helps, since each one adds only 0.14 GB of KV cache.
+  - For headroom, use a lean W4A16 build, or run the reranker on the CPU (frees 1.8 GB).
+- **Server RAM.** Plan at least 20 GB of RAM for the n-gram table, per vLLM instance.
+- **Thinking off.** As with Qwen3.6, set `reasoning_effort` per request when agent accuracy matters more than the first word.
+
+The rest of this document is the November 2026 study that picked Qwen3.6-35B-A3B. Its comparisons still hold for the other models.
 
 The previous default was 2× L40S for 50 users. It is still the "Team assistant on 2× L40S" template.
 

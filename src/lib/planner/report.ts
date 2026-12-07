@@ -71,7 +71,12 @@ export function formulas(state: PlannerState, inf: InfRun | null, ft: FtRun | nu
     it.push({
       title: "Model weights",
       formula: "each part's parameters × its bits ÷ 8 (the precision published checkpoints keep each part in)",
-      lines: [[t(parts + " = "), b(gb(r.W)), t(r.W_off ? " (" + gb(r.W_off) + " off the GPU)" : "")]],
+      lines: [
+        [t(parts + " = "), b(gb(r.W)), t(r.W_off ? " (" + gb(r.W_off) + " off the GPU)" : "")],
+        ...(m.hostParams
+          ? [[t("+ " + fmtP(m.hostParams) + " of n-gram lookup tables, kept in the server's RAM by the runtime = "), b(gb(r.hostGiB))]]
+          : []),
+      ],
     });
     it.push({
       title: "KV cache per user",

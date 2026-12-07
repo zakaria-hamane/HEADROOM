@@ -16,6 +16,8 @@
  *     the embedding total that gives the same weights (tests/fixtures/for-original.ts), and the new format fields are
  *     left out of the lookup-table comparison. The routed experts' own bytes, not their share of the parameters, set
  *     what expert tiers move and what a step reads (speed only).
+ *  6. Lookup tables the runtimes keep in host RAM (`hostParams`: Qwen4 n-gram embeddings, DeepSeek Engram) are not on
+ *     the GPU. The original is given the model without them, and the port's server RAM is compared without them.
  * Memory, GPU counts, fine-tuning and the RAG stack must then match exactly. Speeds, first-word times and costs changed
  * on purpose (prompt reading, compute precision, all-reduce latency) and are checked against published measurements in
  * tests/engine.calibration.test.ts instead.
@@ -42,6 +44,11 @@ function memoryOf(r: Record<string, unknown>) {
 }
 function without<T extends object>(o: T, keys: string[]) {
   return Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
+}
+/** The port's memory results without the host-RAM lookup tables (intended difference 6). */
+function portedMemoryOf(r: engine.InferenceResult) {
+  const ramNeed = r.ramNeed - r.hostGiB;
+  return memoryOf({ ...r, ramNeed, ram: engine.roundUp(ramNeed, engine.STD_RAM) });
 }
 
 function rng(seed: number) {
@@ -185,7 +192,7 @@ describe("engine parity with the original planner", () => {
       for (const g of SAMPLE_GPUS) {
         const s = next();
         const nOverride = cases % 4 === 0 ? [1, 2, 8][cases % 3] : undefined;
-        expectSame(memoryOf(engine.inference(s, g, m, nOverride)), memoryOf(original.inference(s, g, forOriginal(m, s), nOverride)), `${m.id}@${g.id}`);
+        expectSame(portedMemoryOf(engine.inference(s, g, m, nOverride)), memoryOf(original.inference(s, g, forOriginal(m, s), nOverride)), `${m.id}@${g.id}`);
         cases++;
       }
     }
@@ -213,8 +220,9 @@ describe("engine parity with the original planner", () => {
         const s = next();
         const a = engine.finetune(s, g, m),
           b = original.finetune(s, g, forOriginal(m));
-        // the normalised model: embedParams differs on purpose (difference 1), encoder and MTP sizes are new (5)
-        const model = (x: object) => ({ ...without(x, ["encoderParams", "mtpParams"]), embedParams: 0 });
+        // the normalised model: embedParams differs on purpose (difference 1), encoder and MTP sizes are new (5), host
+        // tables are left to the server's RAM (6)
+        const model = (x: object) => ({ ...without(x, ["encoderParams", "mtpParams"]), embedParams: 0, hostParams: 0 });
         expectSame({ ...a, model: model(a.model) }, { ...b, model: model(b.model) }, `ft ${m.id}@${g.id}`);
       }
     }

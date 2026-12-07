@@ -6,7 +6,7 @@ export const siteConfig = {
   description:
     "Size the GPUs for your whole agentic RAG stack, not just the LLM: embedders, rerankers, document parsers, " +
     "speech-to-text, text-to-speech and guardrails on the same cards. Memory, tokens per second, question-to-first-word time, " +
-    "GPU count and cost across 138 LLMs, 175 RAG & agent models and 93 GPUs.",
+    "GPU count and cost across 164 LLMs, 175 RAG & agent models and 93 GPUs.",
   url:
     process.env.NEXT_PUBLIC_SITE_URL ||
     process.env.BETTER_AUTH_URL ||

@@ -277,7 +277,7 @@ export function roundUp(x: number, list: number[]): number {
 
 export type NormModel = Omit<
   Model,
-  "layers" | "hidden" | "heads" | "kvHeads" | "headDim" | "ffn" | "vocab" | "activeParams" | "maxCtx" | "embedParams" | "tied" | "encoderParams" | "mtpParams"
+  "layers" | "hidden" | "heads" | "kvHeads" | "headDim" | "ffn" | "vocab" | "activeParams" | "maxCtx" | "embedParams" | "hostParams" | "tied" | "encoderParams" | "mtpParams"
 > & {
   layers: number;
   hidden: number;
@@ -290,6 +290,7 @@ export type NormModel = Omit<
   activeParams: number;
   maxCtx: number;
   embedParams: number;
+  hostParams: number;
   tied: boolean;
   encoderParams: number;
   mtpParams: number;
@@ -308,6 +309,10 @@ export function normModel(m: Model): NormModel {
   o.ffn = num(o.ffn, o.hidden * 4);
   o.vocab = num(o.vocab, 32000);
   o.params = num(o.params, 7);
+  // Lookup tables the runtimes keep in host RAM (Qwen4 n-gram embeddings, DeepSeek Engram): from here on `params`
+  // is what the GPUs hold, and the tables only count towards the server's RAM.
+  o.hostParams = Math.min(Math.max(0, num(o.hostParams, 0)), o.params * 0.99);
+  o.params -= o.hostParams;
   o.activeParams = num(o.activeParams, o.params);
   o.maxCtx = num(o.maxCtx, 131072);
   o.tied = !!o.tied;
@@ -879,7 +884,10 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const coresRaw = num(s.coresPerGpu, 6) * T.G + num(s.appCores, 8) + (cpuExec ? num(s.offCores, 18) : 0);
   // experts kept on NVMe never need RAM: only the cache in front of them does
   const onDisk = tiers ? tiers.diskGiB : 0;
-  const ramNeed = num(s.appRam, 11) + Math.max(W - onDisk + other, offBytes - onDisk);
+  // lookup tables kept in host RAM by the runtime (n-gram / Engram memory): in the weights' format, at least 8-bit
+  // (4-bit builds keep them in FP8)
+  const hostGiB = (m.hostParams * 1e9 * Math.min(16, Math.max(8, q.b))) / 8 / GiB;
+  const ramNeed = num(s.appRam, 11) + Math.max(W - onDisk + other, offBytes - onDisk) + hostGiB;
   const warn: string[] = [];
   if (!T.valid) warn.push("TP × PP (" + T.rep + ") is larger than the number of GPUs (" + T.G + ").");
   if (T.idle) warn.push(T.idle + " GPU(s) left idle: total GPUs is not a multiple of TP × PP.");
@@ -914,7 +922,7 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     ttft1, ttftK, computeTF, totalTF, share, maxSeqs,
     price, power, costHr, perMTok: tokensHr > 0 ? (costHr / tokensHr) * 1e6 : Infinity, util,
     kwhPerMTok: thr > 0 ? (power / 1000 / (thr * 3600)) * 1e6 : Infinity,
-    coresRaw, cores: roundUp(coresRaw, STD_CPU), ramNeed, ram: roundUp(ramNeed, STD_RAM), warn,
+    coresRaw, cores: roundUp(coresRaw, STD_CPU), hostGiB, ramNeed, ram: roundUp(ramNeed, STD_RAM), warn,
   };
 }
 export type InferenceResult = ReturnType<typeof inference>;

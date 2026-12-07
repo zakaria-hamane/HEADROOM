@@ -115,10 +115,11 @@ function pickId(map: Record<string, unknown>, ids: string[], first: string): str
   return first;
 }
 
-/** The default plan: agentic RAG on half an H100 (one MIG 3g.40gb slice, RAG models inside it). Qwen3.6-35B-A3B in
-    NVIDIA's NVFP4 build (vLLM on Hopper): the most accurate open model with a sub-second first word that fits the slice.
-    Qwen3.8-27B scores higher but, being dense, takes ≈ 2 s to its first word there. See docs/default-model-research.md. */
-export const DEFAULT_MODEL_ID = pickId(MODEL_INDEX, ["qwen3.6-35b-a3b"], MODELS[0].id);
+/** The default plan: agentic RAG on half an H100 (one MIG 3g.40gb slice, RAG models inside it). Qwen4-35B-A3B at 4-bit
+    (vLLM on Hopper, its 20.5B n-gram table in host RAM): the most accurate open model of its size (AA index 25) with a
+    sub-second first word that fits the slice. It replaced Qwen3.6-35B-A3B, which has the same shape and speed.
+    See docs/default-model-research.md. */
+export const DEFAULT_MODEL_ID = pickId(MODEL_INDEX, ["qwen4-35b-a3b", "qwen3.6-35b-a3b"], MODELS[0].id);
 export const DEFAULT_GPU_ID = pickId(GPU_INDEX, ["h100-sxm"], GPUS[0].id);
 
 /** RAG & agent stack starting points. */

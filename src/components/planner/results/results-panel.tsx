@@ -309,6 +309,7 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
           },
         ]
       : []),
+    ...(r.hostGiB > 0 ? [{ text: `N-gram tables in RAM: ${gb(r.hostGiB)}`, warm: true }] : []),
     ...(r.mig
       ? [
           {

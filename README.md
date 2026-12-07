@@ -19,7 +19,7 @@
 </p>
 
 <p>
-  <img alt="138 LLMs" src="https://img.shields.io/badge/LLMs-138-2F6BFF?style=flat-square">
+  <img alt="164 LLMs" src="https://img.shields.io/badge/LLMs-164-2F6BFF?style=flat-square">
   <img alt="40 embedders" src="https://img.shields.io/badge/embedders-40-4C6BFF?style=flat-square">
   <img alt="22 rerankers" src="https://img.shields.io/badge/rerankers-22-6366F1?style=flat-square">
   <img alt="25 speech-to-text models" src="https://img.shields.io/badge/speech--to--text-25-7B61FF?style=flat-square">
@@ -77,7 +77,7 @@ Each model in the stack runs on the GPU with the LLM, on CPU + RAM, or as a host
 
 | In the stack | In the catalog | What Headroom computes |
 | --- | --- | --- |
-| **LLM** | 138 models: Llama, Qwen, DeepSeek, gpt-oss, Gemma and more | Weights and KV cache per user, tokens/s per user, first word under a burst, GPU count, $ per 1M tokens |
+| **LLM** | 164 models: Qwen4, DeepSeek V4, Kimi K3, GLM-5, Mistral Large 4, Gemma 4, gpt-oss and more | Weights and KV cache per user, tokens/s per user, first word under a burst, GPU count, $ per 1M tokens |
 | **Embedders** | 40, e.g. BGE-M3 | Memory, query latency, indexing speed in chunks/s |
 | **Rerankers** | 22, e.g. BGE Reranker v2 M3, hosted APIs | Memory, time to rerank the top passages, pairs/s, or API cost per 1,000 questions |
 | **Speech-to-text** | 25, e.g. Whisper large-v3 and turbo, Distil-Whisper | Memory, × real time, share of a GPU for your live streams, time to transcribe an hour |

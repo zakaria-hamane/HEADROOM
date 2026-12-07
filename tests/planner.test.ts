@@ -10,8 +10,9 @@ import { forOriginal } from "./fixtures/for-original";
 
 const require = createRequire(import.meta.url);
 const original = require("./fixtures/original-engine.cjs");
-// Intended engine changes since the port (see tests/engine.parity.test.ts): corrected embedding total, AWQ bits and
-// weights as the published checkpoints store them.
+// Intended engine changes since the port (see tests/engine.parity.test.ts): corrected embedding total, AWQ bits,
+// weights as the published checkpoints store them, and lookup tables kept in host RAM (`hostParams`: off the GPU,
+// added to the server's RAM).
 original.WQ.awq.b = 4.156;
 
 /** The original UI's runInf(), driven by the original engine. */
@@ -49,7 +50,7 @@ function originalRunInf(state: PlannerState) {
 describe("planner state", () => {
   it("defaults: agentic RAG on half an H100", () => {
     const s = defaultState();
-    expect(s.modelId).toBe("qwen3.6-35b-a3b");
+    expect(s.modelId).toBe("qwen4-35b-a3b");
     expect(s.wq).toBe("nvfp4");
     expect([s.gpuId, s.mig, s.migRag]).toEqual(["h100-sxm", "3g.40gb", "shared"]);
     expect(s.stack.map((x) => x.id)).toEqual(["qwen3-embedding-0.6b", "bge-reranker-v2-m3"]);
@@ -82,7 +83,7 @@ describe("planner state", () => {
     expect(s.users).toBe(16); // the default
     expect(s.seq).toBe(16384);
     expect(s.wq).toBe("nvfp4");
-    expect(s.modelId).toBe("qwen3.6-35b-a3b");
+    expect(s.modelId).toBe("qwen4-35b-a3b");
     expect(s.gpuId).toBe("h100-sxm");
     expect(s.offload).toMatchObject({ on: true, target: "ram", layers: 4 });
     expect(s.stack).toEqual([{ id: "bge-m3", prec: "int8", place: "cpu", qTok: 32 }]);
@@ -130,7 +131,9 @@ describe("planner runs", () => {
       // speeds, first word and cost changed on purpose: see tests/engine.calibration.test.ts
       // the original reaches the same weights through another embedding total: equal to rounding
       for (const k of ["used", "usableRep"] as const) expect(Math.abs(mine[k] / ref[k] - 1), k).toBeLessThan(1e-12);
-      for (const k of ["costHr", "maxSeqs", "cores", "ram"] as const) expect(mine[k], k).toBe(ref[k]);
+      for (const k of ["costHr", "maxSeqs", "cores"] as const) expect(mine[k], k).toBe(ref[k]);
+      // the port adds the host-RAM lookup tables to the server's RAM
+      expect(mine.ramNeed - mine.hostGiB, "ram").toBeCloseTo(ref.ramNeed, 9);
       expect(Number.isFinite(mine.llmLoad), "llmLoad").toBe(true);
       expect(mine.warn).toEqual(ref.warn);
       expect(mine.st.gpuMem).toBe(ref.st.gpuMem);
@@ -167,7 +170,7 @@ describe("planner runs", () => {
     const sweep = scalingSweep(defaultState(), 4);
     expect(sweep[0].speed).toBeGreaterThan(sweep[sweep.length - 1].speed);
     const sum = planSummary(defaultState());
-    expect(sum).toMatchObject({ mode: "inf", model: "Qwen3.6 35B-A3B", fits: true });
+    expect(sum).toMatchObject({ mode: "inf", model: "Qwen4 35B-A3B", fits: true });
     expect(planSummary({ ...defaultState(), mode: "ft" })).toMatchObject({ mode: "ft" });
   });
 });

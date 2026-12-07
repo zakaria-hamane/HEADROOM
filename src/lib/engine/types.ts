@@ -11,6 +11,9 @@ export interface Model {
   params: number;
   activeParams?: number | null;
   embedParams?: number | null;
+  /** Billions of lookup-only table parameters (n-gram / Engram memory) that the serving runtimes keep in host RAM.
+   *  Included in `params`; the GPUs hold the rest. */
+  hostParams?: number | null;
   tied?: boolean | null;
   /** Billions of parameters in the vision / audio encoders and their projectors (included in params). */
   encoderParams?: number | null;
