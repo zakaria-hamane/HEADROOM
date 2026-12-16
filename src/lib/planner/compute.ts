@@ -1,7 +1,7 @@
 import {
   autoEngine,
   ENGINES,
-  expertTiersOn,
+  expertsMoved,
   finetune,
   HOSTS,
   inference,
@@ -46,7 +46,7 @@ export type FtRun = FinetuneResult & { fitN: number | null };
 export type PlannerResults = { mode: "inf"; inf: InfRun; ft: null } | { mode: "ft"; inf: null; ft: FtRun };
 
 export function runtimeFor(state: PlannerState, gpu: Gpu) {
-  return ENGINES[state.engine === "auto" ? autoEngine(state.wq, gpu, expertTiersOn(state, currentModel(state))) : state.engine] || ENGINES.vllm;
+  return ENGINES[state.engine === "auto" ? autoEngine(state.wq, gpu, expertsMoved(state, currentModel(state))) : state.engine] || ENGINES.vllm;
 }
 
 /** The smallest share of routed experts (%) to keep off the GPU with colibri-style expert tiers so the plan sits at
@@ -84,6 +84,15 @@ export function colibriFewerGpus(state: PlannerState, current: number): { n: num
     if (r.fits && r.ratio <= 0.9 && r.speed >= READ_TPS && r.llmLoad < 1) return { n, pct, r };
   }
   return null;
+}
+
+/** With colibri-style expert tiers: when more sits off the GPUs than memory asks for, the smallest expert share that
+ *  still fits and the faster plan it gives. null when nothing is moved, memory is tight, or it wouldn't be faster. */
+export function colibriRoom(state: PlannerState, now: InfRun): { pct: number; r: InfRun } | null {
+  if (now.offBytes < 0.01 || !now.fits || now.ratio > 0.9) return null;
+  const pct = fitExpertShare(state, now.T.G);
+  const r = runInference({ ...state, autoN: false, n: now.T.G, offload: { ...state.offload, on: true, experts: true, by: "pct", kv: false, pct } });
+  return r.fits && r.ratio <= 0.9 && r.speed > now.speed * 1.05 ? { pct, r } : null;
 }
 
 function stackCtx(state: PlannerState, gpu: Gpu, G?: number): StackContext {

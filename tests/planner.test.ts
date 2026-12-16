@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { COMPANION_INDEX } from "@/lib/catalog";
 import { autoEngine } from "@/lib/engine";
 import { defaultState, PRESETS, presetStack, READ_TPS, type PlannerState } from "@/lib/planner/defaults";
-import { colibriFewerGpus, compareInference, fitExpertShare, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
+import { colibriFewerGpus, colibriRoom, compareInference, fitExpertShare, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
 import { currentGpu, currentModel, decodeSetup, encodeSetup, sanitizeState, setPath } from "@/lib/planner/state";
 import { templateState } from "@/lib/planner/templates";
 import { forOriginal } from "./fixtures/for-original";
@@ -210,6 +210,33 @@ describe("colibri toggle (offload card)", () => {
       // a plan that didn't fit now fits with headroom
       if (!before.fits) expect(after.ratio).toBeLessThanOrEqual(0.9);
     }
+  });
+
+  it("changes nothing when the model already fits (whole H100, default plan)", () => {
+    const s = { ...defaultState(), mig: "" };
+    const before = runInference(s),
+      on = toggleOn(s),
+      after = runInference(on);
+    expect(on.offload.pct).toBe(0);
+    // "Auto" moves to colibri's runtime only once experts leave the GPU
+    expect(after.engine).toBe(before.engine);
+    for (const k of ["speed", "ttft1", "thr", "used", "ram"] as const) expect(after[k], k).toBe(before[k]);
+    expect(runInference({ ...on, offload: { ...on.offload, pct: 1 } }).engine).toBe("colibri");
+    expect(colibriRoom(on, after)).toBeNull();
+  });
+
+  it("counts experts and KV cache in RAM apart, and offers the room left on the GPU", () => {
+    const on = toggleOn({ ...defaultState(), mig: "" });
+    const all = { ...on, offload: { ...on.offload, pct: 100, kv: true } };
+    const r = runInference(all),
+      kvOnGpu = runInference({ ...all, offload: { ...all.offload, kv: false } });
+    expect(r.expertTier!.bytesKV).toBeCloseTo(r.KV_off, 9);
+    expect(kvOnGpu.expertTier!.bytesKV).toBe(0);
+    // a step picks a share of the experts in RAM, never more than the batch can touch
+    expect(r.expertTier!.bytesRam).toBeLessThanOrEqual(r.W_off * (1 - Math.pow(1 - 8 / 256, r.users)) + 1e-9);
+    const room = colibriRoom(all, r)!;
+    expect(room.pct).toBe(0);
+    expect(room.r.speed).toBeGreaterThan(r.speed * 5);
   });
 
   it("offers fewer GPUs only when every user still gets reading speed", () => {

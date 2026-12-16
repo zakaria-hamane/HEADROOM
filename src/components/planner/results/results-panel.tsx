@@ -20,6 +20,7 @@ import { cn } from "@/lib/utils";
 function Headline({
   ratio,
   used,
+  ofLabel = "of usable VRAM",
   ofText,
   detail,
   pills,
@@ -27,6 +28,8 @@ function Headline({
 }: {
   ratio: number;
   used: number;
+  /** what the percentage is a share of */
+  ofLabel?: string;
   ofText: string;
   detail: string;
   pills: { text: string; warm?: boolean }[];
@@ -36,7 +39,7 @@ function Headline({
     <div>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <StatusPill ratio={ratio} />
-        <span className="text-xs text-muted">of usable VRAM</span>
+        <span className="text-xs text-muted">{ofLabel}</span>
       </div>
       <div className="mt-2 flex items-end justify-between gap-3">
         <Tweened value={ratio * 100} format={(v) => `${nf(v, 0)}%`} className="text-[52px] leading-none font-semibold tracking-[-0.03em]" />
@@ -226,7 +229,11 @@ function boundText(r: InfRun): React.ReactNode {
     ram: (
       <>
         Limit: <b className="text-fg">system RAM bandwidth</b>:{" "}
-        {t ? `${gb(t.bytesRam)} of experts read from RAM per step (they answer ${pc(t.hRam)} of the expert picks).` : `${gb(r.offBytes)} read from RAM per token.`}
+        {t
+          ? t.hRam > 0
+            ? `${gb(t.bytesRam)} of experts${t.bytesKV > 0 ? ` and ${gb(t.bytesKV)} of KV cache` : ""} read from RAM per step (the experts there answer ${pc(t.hRam)} of the picks).`
+            : `${gb(t.bytesKV)} of KV cache read from RAM per step.`
+          : `${gb(r.offBytes)} read from RAM per token.`}
       </>
     ),
     cpu: (
@@ -236,7 +243,7 @@ function boundText(r: InfRun): React.ReactNode {
     ),
     pcie: (
       <>
-        Limit: <b className="text-fg">PCIe</b>: {gb(t ? t.bytesRam + t.bytesDisk : r.offBytes)} copied to the GPU per {t ? "step" : "token"}.
+        Limit: <b className="text-fg">PCIe</b>: {gb(t ? t.bytesRam + t.bytesDisk + t.bytesKV : r.offBytes)} copied to the GPU per {t ? "step" : "token"}.
       </>
     ),
     nvme: (
@@ -350,6 +357,7 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
       <Headline
         ratio={r.ratio}
         used={r.used}
+        ofLabel={r.mig ? `of the ${r.mig.profile.name} slice's usable VRAM` : r.T.G === 1 && !g.unified ? "of the whole GPU's usable VRAM" : undefined}
         ofText={`of ${nf(r.usableRep, 1)} GB usable${T.dp > 1 ? " per replica" : ""}`}
         detail={`${nf(r.totalRep, 0)} GB on ${T.rep}× ${gpuLabel(g)}${T.dp > 1 ? ` per replica · ${T.dp} ${r.mig ? "copies" : "replicas"} (${T.G} ${r.mig ? "slices" : "GPUs"})` : ""} · ${nf(r.usablePerGpu, 1)} GB usable per ${r.mig ? "slice" : "GPU"} · runtime: ${r.E.l}`}
         pills={pills}

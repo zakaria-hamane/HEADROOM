@@ -10,7 +10,7 @@ import { Hint } from "@/components/ui/input";
 import { usePlanner } from "@/components/planner/context";
 import { NumberField, RangeInput } from "@/components/planner/inputs";
 import { HOSTS } from "@/lib/engine";
-import { colibriFewerGpus, fitExpertShare } from "@/lib/planner/compute";
+import { colibriFewerGpus, colibriRoom, fitExpertShare } from "@/lib/planner/compute";
 import type { OffloadState } from "@/lib/planner/defaults";
 import { gb, gpuLabel, nf, spd } from "@/lib/planner/format";
 import { cn } from "@/lib/utils";
@@ -27,6 +27,7 @@ export function OffloadCard() {
   // on MIG the plan counts slices, not GPUs
   const unit = r?.mig ? `MIG ${r.mig.profile.name}` : gpuLabel(gpu);
   const gpuName = `${G}× ${unit}`;
+  const chip = (r?.mig ? "slice" : "GPU") + (G > 1 ? "s" : "");
 
   // Turning colibri on keeps the GPUs the plan uses and moves only the experts that don't fit on them (none when the
   // model already fits). Fewer GPUs is offered below, with its speed, never applied silently. Off: no offloading.
@@ -40,6 +41,7 @@ export function OffloadCard() {
     });
   };
   const fitHere = () => r && patch({ offload: { ...o, by: "pct", kv: false, pct: fitExpertShare(state, r.T.G) } });
+  const room = React.useMemo(() => (tiersOn && r ? colibriRoom(state, r) : null), [state, tiersOn, r]);
   const fewer = React.useMemo(() => (tiersOn && r && r.T.G > 1 ? colibriFewerGpus(state, r.T.G) : null), [state, tiersOn, r]);
 
   return (
@@ -58,19 +60,37 @@ export function OffloadCard() {
           {tiersOn && t ? (
             <div className="mt-2.5 grid gap-2 rounded-xl border border-line bg-panel-2 px-3.5 py-3 text-xs text-muted">
               {r.W_off < 0.01 ? (
-                <p>
-                  Everything fits on {gpuName}, so colibri keeps every expert on the {r.mig ? "slice" : "GPU"}{G > 1 ? "s" : ""} and nothing slows down. Move
-                  experts with the slider below, or use fewer GPUs.
-                </p>
+                r.kvOff ? (
+                  <p>
+                    Every expert stays on the {chip}. Only the KV cache ({gb(r.KV_off)}) is in RAM, adding {nf(r.tOff * 1000, 1)} ms per token.
+                  </p>
+                ) : (
+                  <p>
+                    {r.fits ? `Everything fits on ${gpuName}, so every expert stays` : "Every expert is"} on the {chip} and the plan runs on {r.E.l}, as
+                    without colibri. Move experts with the slider below to free GPU memory; that makes answers slower.
+                  </p>
+                )
               ) : (
                 <p>
                   The GPU keeps {nf(t.fG * 100, 0)}% of the experts and answers {nf(t.hGpu * 100, 0)}% of the expert picks
                   {t.hRam > 0.0005 ? `, RAM ${nf(t.hRam * 100, 0)}%` : ""}
-                  {t.hDisk > 0.0005 ? `, NVMe ${nf(t.hDisk * 100, 0)}%` : ""}. Each step reads ≈ {gb(t.bytesRam)} from RAM
+                  {t.hDisk > 0.0005 ? `, NVMe ${nf(t.hDisk * 100, 0)}%` : ""}. Each step reads ≈ {gb(t.bytesRam)} of experts{t.bytesKV > 0 ? ` and ${gb(t.bytesKV)} of KV cache` : ""} from RAM
                   {t.bytesDisk > 0 ? ` and ${gb(t.bytesDisk)} from NVMe` : ""}
                   {r.cpuExec ? ", with the CPU running those experts" : ", copied over PCIe"}, adding {nf(r.tOff * 1000, 1)} ms per token.
+                  {t.fG < 0.005 ? ` The ${chip} still holds the other ${gb(r.W_gpu)} of weights (attention, embeddings): colibri only moves experts.` : ""}
                 </p>
               )}
+              {room ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    {room.pct === 0 ? `Everything fits on ${gpuName} with nothing moved` : `${gpuName} needs only ${room.pct}% of the experts moved`}:{" "}
+                    {spd(room.r.speed)} tok/s per user instead of {spd(r.speed)}.
+                  </span>
+                  <Button size="sm" onClick={() => patch({ autoN: false, n: G, offload: { ...o, by: "pct", kv: false, pct: room.pct } })}>
+                    {room.pct === 0 ? `Keep everything on the ${chip}` : `Move only ${room.pct}%`}
+                  </Button>
+                </div>
+              ) : null}
               {r.ratio > 0.9 ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <span>{r.fits ? "GPU memory is tight." : "This doesn't fit yet."}</span>

@@ -250,6 +250,8 @@ The colibri toggle in the Offloading card models [colibri](https://github.com/Ju
 
 The RTX 3070 row sets one constant: 0.4 ms per layer for handing tokens from the GPU to the CPU's experts and back (`EXPERT_HANDOFF_MS`). Without it the engine gave about 60 tok/s. The NVMe row isn't fitted. Expert reads use 40% of the drive's rated speed (`NVME_EXPERT_EFF`), in line with the 2–6.4 GB/s colibri measures on 7 GB/s drives. The SFF card's compute isn't published, so the prompt row is a rough check. All of these are in `tests/engine.calibration.test.ts`.
 
+**Fixed on 16 Dec 2026:** with the toggle on and no experts moved, "Auto" still switched to colibri's runtime. A plan that fit on the GPU then looked slower for no reason (Qwen4-35B-A3B on a whole H100: 135 → 79 tok/s per user). "Auto" now picks colibri only once experts leave the GPU. The RAM read per step also lists experts and KV cache apart.
+
 ## Quantized MoE and hybrid checkpoints (28 Nov 2026)
 
 **What was wrong.** The engine counted every weight except the embeddings and LM head in the 4-bit format. Published builds of MoE and hybrid models keep more than that at higher precision, so Headroom undercounted them by up to 20%. NVIDIA's NVFP4 build of the default model, Qwen3.6-35B-A3B, is 23.4 GB on disk (21.8 GiB); Headroom counted 20.2 GiB.

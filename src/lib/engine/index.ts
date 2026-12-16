@@ -617,7 +617,7 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     q = WQ[s.wq as string] || WQ.bf16,
     kq = KQ[s.kvq as string] || KQ.fp16;
   const expertTiers = expertTiersOn(s, m);
-  const engKey = s.engine === "auto" ? autoEngine(s.wq, g, expertTiers) : (s.engine as string),
+  const engKey = s.engine === "auto" ? autoEngine(s.wq, g, expertsMoved(s, m)) : (s.engine as string),
     E = ENGINES[engKey] || ENGINES.vllm;
   const st = nOverride ? Object.assign({}, s, { hw: "single", n: nOverride }) : s;
   const T = topology(st),
@@ -857,7 +857,8 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const { touched, bytesW, bytesKV, tMem, tComp, tComm, tP2p, tPromptIO, tGpu, tStep, tStepDecode, promptTok, promptShare } = cur;
   ({ tOff, tRam, tCpu, offBw, offBound } = cur.o);
   const tDisk = cur.o.tDisk;
-  const expertTier = tiers ? { ...tiers, bytesRam: cur.o.bytesRam / GiB, bytesDisk: cur.o.bytesDisk / GiB } : null;
+  // GiB read each step: experts from RAM, experts from NVMe, and the KV cache when it is in RAM too
+  const expertTier = tiers ? { ...tiers, bytesRam: Math.max(0, cur.o.bytesRam / GiB - KV_off), bytesDisk: cur.o.bytesDisk / GiB, bytesKV: KV_off } : null;
   const speed = 1 / tStep;
   const bound =
     tOff > tGpu + tComm ? offBound : tComm + tP2p > tGpu ? "comm" : tComp > tMem ? (promptShare >= 0.5 ? "prompts" : "compute") : "bandwidth";
@@ -932,8 +933,15 @@ export function expertTiersOn(s: { offload?: OffloadSettings | null }, m: { moe?
   return !!(s.offload && s.offload.on && s.offload.experts && m.moe && m.moe.experts);
 }
 
-export function autoEngine(wq: string | undefined, g: Gpu | null | undefined, expertTiers = false): string {
-  if (expertTiers) return "colibri";
+/** True when some experts really leave the GPU. With the toggle on and nothing moved, the plan is an ordinary one. */
+export function expertsMoved(s: { offload?: OffloadSettings | null }, m: { moe?: { experts?: number | null } | null }): boolean {
+  const o = s.offload;
+  return expertTiersOn(s, m) && num(o && (o.by === "pct" ? o.pct : o.layers), 0) > 0;
+}
+
+/** The runtime "Auto" picks. `moved`: experts are kept off the GPU (expertsMoved), which is what colibri is for. */
+export function autoEngine(wq: string | undefined, g: Gpu | null | undefined, moved = false): string {
+  if (moved) return "colibri";
   const q: Partial<WeightFormat> = WQ[wq as string] || {};
   if (g && g.vendor === "Apple") return "mlx";
   if (q.gguf) return "llamacpp";

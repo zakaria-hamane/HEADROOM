@@ -52,7 +52,7 @@ export function HardwareCard() {
     hint = state.autoN
       ? fitN
         ? `Auto picked ${G}: the smallest count that fits`
-        : "The model doesn't fit in one slice: pick a larger slice or whole GPUs"
+        : "The model doesn't fit in one slice: pick a larger slice or the whole GPU"
       : fitN
         ? fitN === G
           ? "The smallest count that fits"
@@ -141,7 +141,7 @@ export function HardwareCard() {
             Split each GPU into slices (NVIDIA MIG)
           </label>
           <Select id={fid("mig")} value={profiles.some((p) => p.name === state.mig) ? state.mig : ""} onChange={(e) => set("mig", e.target.value)}>
-            <option value="">No: whole GPUs</option>
+            <option value="">{`Whole GPU, not split · ${nf(gpu.memGB || 0, 0)} GB · all of the compute`}</option>
             {profiles.map((p) => (
               <option key={p.name} value={p.name}>
                 {`${p.name} · ${nf((gpu.memGB || 0) * p.mem, 0)} GB · ${p.smText} of the compute · up to ${p.max} per GPU`}
