@@ -4,10 +4,10 @@ import * as React from "react";
 import Link from "next/link";
 import { Trophy } from "lucide-react";
 import { StatusPill } from "@/components/ui/status";
-import { KQ, OPTIM, roundUp, STD_RAM, WQ } from "@/lib/engine";
+import { KQ, OPTIM, WQ } from "@/lib/engine";
 import { runPlanner } from "@/lib/planner/compute";
 import type { PlannerState } from "@/lib/planner/defaults";
-import { duration, gb, gpuLabel, money, nf, spd, tm } from "@/lib/planner/format";
+import { duration, gb, gpuLabel, money, nf, size, spd, tm } from "@/lib/planner/format";
 import { methodLabel } from "@/lib/planner/report";
 import { sanitizeState } from "@/lib/planner/state";
 
@@ -88,7 +88,7 @@ export function ComparePlans({ plans }: { plans: ComparePlanInput[] }) {
   add("Server", (x) => {
     const r = x.results.inf;
     if (!r) return na;
-    return { text: `${r.cores} cores · ${roundUp(r.ramNeed + r.st.ram, STD_RAM)} GB RAM · ${gb(r.used)} on GPUs` };
+    return { text: `${r.cores} cores · ${r.host.unified ? "" : `${size(r.host.ram.size)} RAM · `}${size(r.host.ssd.size, 1000)} SSD · ${gb(r.used)} on GPUs` };
   });
 
   const visible = rows.filter((r) => r.cells.some((c) => c !== na));

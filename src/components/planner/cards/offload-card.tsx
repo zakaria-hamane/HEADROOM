@@ -4,15 +4,13 @@ import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Segmented } from "@/components/ui/segmented";
-import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Hint } from "@/components/ui/input";
 import { usePlanner } from "@/components/planner/context";
 import { NumberField, RangeInput } from "@/components/planner/inputs";
-import { HOSTS } from "@/lib/engine";
-import { colibriFewerGpus, colibriRoom, fitExpertShare } from "@/lib/planner/compute";
+import { colibriFewerGpus, colibriRoom, colibriSpill, fitExpertShare } from "@/lib/planner/compute";
 import type { OffloadState } from "@/lib/planner/defaults";
-import { gb, gpuLabel, nf, spd } from "@/lib/planner/format";
+import { gb, gpuLabel, nf, size, spd } from "@/lib/planner/format";
 import { cn } from "@/lib/utils";
 
 export function OffloadCard() {
@@ -42,15 +40,16 @@ export function OffloadCard() {
   };
   const fitHere = () => r && patch({ offload: { ...o, by: "pct", kv: false, pct: fitExpertShare(state, r.T.G) } });
   const room = React.useMemo(() => (tiersOn && r ? colibriRoom(state, r) : null), [state, tiersOn, r]);
+  const spill = React.useMemo(() => (tiersOn && r ? colibriSpill(state, r) : null), [state, tiersOn, r]);
   const fewer = React.useMemo(() => (tiersOn && r && r.T.G > 1 ? colibriFewerGpus(state, r.T.G) : null), [state, tiersOn, r]);
 
   return (
     <Card>
-      <CardTitle step={5}>Offloading to RAM or NVMe</CardTitle>
+      <CardTitle step={5}>Offloading to RAM or SSD</CardTitle>
       {r ? (
         <>
           <Switch className="mt-3" checked={tiersOn} disabled={!moe} onCheckedChange={toggleTiers}>
-            colibri: hot experts on the GPU, the rest in RAM or on NVMe
+            colibri: hot experts on the GPU, the rest in RAM or on the SSD
           </Switch>
           <Hint className="mt-1 block">
             {moe
@@ -74,11 +73,26 @@ export function OffloadCard() {
                 <p>
                   The GPU keeps {nf(t.fG * 100, 0)}% of the experts and answers {nf(t.hGpu * 100, 0)}% of the expert picks
                   {t.hRam > 0.0005 ? `, RAM ${nf(t.hRam * 100, 0)}%` : ""}
-                  {t.hDisk > 0.0005 ? `, NVMe ${nf(t.hDisk * 100, 0)}%` : ""}. Each step reads ≈ {gb(t.bytesRam)} of experts{t.bytesKV > 0 ? ` and ${gb(t.bytesKV)} of KV cache` : ""} from RAM
-                  {t.bytesDisk > 0 ? ` and ${gb(t.bytesDisk)} from NVMe` : ""}
+                  {t.hDisk > 0.0005 ? `, the SSD ${nf(t.hDisk * 100, 0)}%` : ""}. Each step reads ≈ {gb(t.bytesRam)} of experts{t.bytesKV > 0 ? ` and ${gb(t.bytesKV)} of KV cache` : ""} from RAM
+                  {t.bytesDisk > 0 ? ` and ${gb(t.bytesDisk)} from the SSD` : ""}
                   {r.cpuExec ? ", with the CPU running those experts" : ", copied over PCIe"}, adding {nf(r.tOff * 1000, 1)} ms per token.
                   {t.fG < 0.005 ? ` The ${chip} still holds the other ${gb(r.W_gpu)} of weights (attention, embeddings): colibri only moves experts.` : ""}
                 </p>
+              )}
+              {r.host.ram.fits ? null : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    {r.host.unified ? "The memory" : `${size(r.host.ram.size)} of RAM`} is too small: {gb(r.host.ram.used)} needed, {gb(r.host.ram.usable)} usable.
+                    {spill
+                      ? ` Keep ${gb(spill.expertTier!.ramGiB)} of experts in RAM and read the other ${gb(spill.expertTier!.diskGiB)} from the SSD: ${spd(spill.speed)} tok/s per user.`
+                      : ""}
+                  </span>
+                  {spill ? (
+                    <Button size="sm" onClick={() => patch({ autoN: false, n: G, offload: { ...o, target: "nvme", cacheGB: null } })}>
+                      Use the SSD for the rest
+                    </Button>
+                  ) : null}
+                </div>
               )}
               {room ? (
                 <div className="flex flex-wrap items-center gap-2">
@@ -124,9 +138,10 @@ export function OffloadCard() {
                 onChange={(v) => set("offload.target", v)}
                 options={[
                   { value: "ram", label: "System RAM" },
-                  { value: "nvme", label: "NVMe" },
+                  { value: "nvme", label: tiersOn ? "RAM first, then the SSD" : "SSD" },
                 ]}
               />
+              <Hint>Their sizes and speeds are under Hardware.</Hint>
             </div>
             <div className="mt-3 grid gap-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -161,11 +176,13 @@ export function OffloadCard() {
                 className="mt-3"
                 id={fid("cacheGB")}
                 label="RAM caching experts (GB)"
-                hint="Experts that don't fit here are read from the drive when a token picks them."
+                hint={`Empty = ${state.ramGB != null ? "all the RAM the plan leaves free" : "32 GB, until you set the RAM size under Hardware"}. The other experts are read from the SSD when a token picks them.`}
                 value={o.cacheGB}
+                nullable
+                placeholder={t && o.cacheGB == null ? `Auto (${nf(t.ramGiB, 1)} used)` : undefined}
                 min={0}
                 max={4096}
-                onCommit={(v) => set("offload.cacheGB", v ?? 0)}
+                onCommit={(v) => set("offload.cacheGB", v)}
               />
             ) : null}
             <Switch className="mt-3" checked={o.kv} onCheckedChange={(v) => set("offload.kv", v)}>
@@ -182,18 +199,6 @@ export function OffloadCard() {
                   { value: "pcie", label: "The GPU, copied over PCIe" },
                 ]}
               />
-            </div>
-            <div className="mt-3 grid gap-1.5">
-              <label htmlFor={fid("host")} className="text-xs font-semibold text-muted">
-                Server memory
-              </label>
-              <Select id={fid("host")} value={state.host} onChange={(e) => set("host", e.target.value)}>
-                {Object.entries(HOSTS).map(([k, h]) => (
-                  <option key={k} value={k}>
-                    {h.l} · ≈ {nf(h.bw, 0)} GB/s
-                  </option>
-                ))}
-              </Select>
             </div>
             {!tiersOn && o.on && r.offBytes > 0 ? (
               <p className="mt-2.5 text-xs text-muted">

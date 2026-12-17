@@ -252,6 +252,26 @@ The RTX 3070 row sets one constant: 0.4 ms per layer for handing tokens from the
 
 **Fixed on 16 Dec 2026:** with the toggle on and no experts moved, "Auto" still switched to colibri's runtime. A plan that fit on the GPU then looked slower for no reason (Qwen4-35B-A3B on a whole H100: 135 → 79 tok/s per user). "Auto" now picks colibri only once experts leave the GPU. The RAM read per step also lists experts and KV cache apart.
 
+## Server RAM and SSD (17 Dec 2026)
+
+Offloading moves data to the server's RAM or SSD, but the planner only recommended a RAM size and never checked that the data fits. The Hardware card now has a size and a speed for both, and the results show what the plan keeps in each (`src/lib/engine/host.ts`).
+
+**In RAM:** the weights or experts moved there, the KV cache if it is off the GPU, the n-gram tables, the RAG & agent models set to run on the CPU, and 11 GB for the app and the system.
+
+**On the SSD:** every model file, the KV cache if the SSD is the target without colibri, and 50 GB for the system, containers and the app. With the SSD as the target, the part of the LLM read while answering is listed apart. It grows with the share you move; the total doesn't, because those bytes come from the same files.
+
+**Usable:** 90% of each size. A 1 TB drive counts as 931 GB, because the planner's GB are GiB and drives are sold in decimal GB.
+
+**Auto** picks the smallest standard size that holds the plan. For RAM it also leaves room to load the whole model, so it gives the same size as before on every template (the Mac one aside: see unified memory).
+
+**colibri with the SSD:** experts fill the RAM the rest of the plan leaves free, and the others are read from the SSD. If the RAM is sized automatically, the cache stays at 32 GB as before.
+
+**Several copies on one server** (MIG slices, replicas) each keep their own offloaded data and n-gram tables. For a cluster the figures are for one server.
+
+**Unified memory** (Apple, DGX Spark): the CPU and the GPU share one memory, so moving data to RAM frees nothing. The planner now counts both in that memory and says when they don't fit.
+
+The 90%, 11 GB and 50 GB are assumptions, not measurements. All three can be changed in Advanced settings.
+
 ## Quantized MoE and hybrid checkpoints (28 Nov 2026)
 
 **What was wrong.** The engine counted every weight except the embeddings and LM head in the 4-bit format. Published builds of MoE and hybrid models keep more than that at higher precision, so Headroom undercounted them by up to 20%. NVIDIA's NVFP4 build of the default model, Qwen3.6-35B-A3B, is 23.4 GB on disk (21.8 GiB); Headroom counted 20.2 GiB.

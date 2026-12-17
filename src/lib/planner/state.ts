@@ -102,8 +102,12 @@ export function sanitizeState(input: unknown): PlannerState {
   s.offload.target = oneOf(s.offload.target, ["ram", "nvme"], "ram");
   s.offload.exec = oneOf(s.offload.exec, ["cpu", "pcie"], "cpu");
   s.offload.experts = s.offload.experts === true;
-  const cacheGB = Number(s.offload.cacheGB);
-  s.offload.cacheGB = Number.isFinite(cacheGB) ? Math.min(4096, Math.max(0, cacheGB)) : DEFAULT_STATE.offload.cacheGB;
+  if (s.offload.cacheGB != null) s.offload.cacheGB = Math.min(4096, Math.max(0, s.offload.cacheGB));
+  // plans saved before the server's RAM had a size carry the old default cache (32 GB): let it follow the RAM
+  if (!("ramGB" in input) && s.offload.cacheGB === 32) s.offload.cacheGB = null;
+  if (s.ramGB != null) s.ramGB = Math.min(65536, Math.max(1, s.ramGB));
+  if (s.ssdGB != null) s.ssdGB = Math.min(1e6, Math.max(1, s.ssdGB));
+  s.hostUsable = Math.min(1, Math.max(0.05, s.hostUsable));
   s.users = Math.min(100000, Math.max(1, Math.round(s.users) || 1));
   s.seq = Math.min(4194304, Math.max(64, Math.round(s.seq) || 8192));
   s.agentSteps = Math.min(50, Math.max(1, Math.round(s.agentSteps) || 1));

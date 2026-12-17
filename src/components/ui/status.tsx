@@ -4,9 +4,10 @@ import { cn } from "@/lib/utils";
 
 const ICONS = { good: CircleCheck, warning: Info, serious: TriangleAlert, critical: OctagonX } as const;
 
-/** Memory status: icon + label (never color alone). */
-export function StatusPill({ ratio, className, size = "md" }: { ratio: number; className?: string; size?: "sm" | "md" }) {
-  const st = memoryStatus(ratio);
+/** Memory status: icon + label (never color alone). `problem`: what stops the plan elsewhere, e.g. "RAM too small". */
+export function StatusPill({ ratio, problem, className, size = "md" }: { ratio: number; problem?: string | null; className?: string; size?: "sm" | "md" }) {
+  const gpu = memoryStatus(ratio);
+  const st = problem && gpu.level !== "critical" ? { ...memoryStatus(Infinity), label: problem } : gpu;
   const Icon = ICONS[st.level];
   return (
     <span

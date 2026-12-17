@@ -9,6 +9,10 @@ export function nf(x: number, d: number): string {
 export function gb(x: number): string {
   return nf(x, Math.abs(x) >= 10 ? 1 : 2) + " GB";
 }
+/** Size of a drive or of a server's RAM as sold: "512 GB", "2 TB". `k`: GB in a TB (1024 for RAM, 1000 for drives). */
+export function size(x: number, k = 1024): string {
+  return x >= k ? nf(x / k, Number.isInteger(x / k) ? 0 : 1) + " TB" : nf(x, 0) + " GB";
+}
 export function spd(v: number): string {
   return nf(v, v >= 100 ? 0 : v >= 1 ? 1 : 2);
 }

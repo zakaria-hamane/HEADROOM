@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { COMPANION_INDEX } from "@/lib/catalog";
 import { autoEngine } from "@/lib/engine";
 import { defaultState, PRESETS, presetStack, READ_TPS, type PlannerState } from "@/lib/planner/defaults";
-import { colibriFewerGpus, colibriRoom, compareInference, fitExpertShare, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
+import { capacityLimits, colibriFewerGpus, colibriRoom, colibriSpill, compareInference, fitExpertShare, planSummary, runFinetune, runInference, scalingSweep } from "@/lib/planner/compute";
 import { currentGpu, currentModel, decodeSetup, encodeSetup, sanitizeState, setPath } from "@/lib/planner/state";
 import { templateState } from "@/lib/planner/templates";
 import { forOriginal } from "./fixtures/for-original";
@@ -252,5 +252,109 @@ describe("colibri toggle (offload card)", () => {
     // DeepSeek V4 Flash for 20 users: 1 GPU would fit but leave users below reading speed
     const ds = toggleOn({ ...defaultState(), ...plans[4] });
     expect(colibriFewerGpus(ds, runInference(ds).T.G)!.n).toBeGreaterThan(1);
+  });
+});
+
+describe("server RAM and SSD", () => {
+  const colibri = (p: Partial<PlannerState>, offload: Partial<PlannerState["offload"]>): PlannerState => {
+    const s = defaultState();
+    return { ...s, ...p, offload: { ...s.offload, on: true, experts: true, by: "pct", kv: false, exec: "cpu", ...offload } };
+  };
+  // a desktop with one 16 GB card: DeepSeek V4 Flash doesn't fit in its RAM
+  const desktop: Partial<PlannerState> = {
+    modelId: "deepseek-v4-flash", gpuId: "rtx-5080", mig: "", wq: "q4_0", kvq: "fp16", users: 1, stack: [], host: "desktop", autoN: false, n: 1,
+  };
+  const part = (t: { parts: { kind: string; value: number }[] }, kind: string) => t.parts.find((p) => p.kind === kind)?.value ?? 0;
+
+  it("sizes itself to the plan, at least as large as the RAM the planner always recommended", () => {
+    for (const p of [{}, { mig: "" }, { modelId: "llama-3.3-70b", mig: "", wq: "fp8", users: 64 }, desktop] as Partial<PlannerState>[]) {
+      const r = runInference({ ...defaultState(), ...p });
+      expect(r.host.fits).toBe(true);
+      expect(r.host.ram.auto && r.host.ssd.auto).toBe(true);
+      expect(r.host.ram.size).toBeGreaterThanOrEqual(r.ram);
+      expect(r.host.ram.usable).toBeCloseTo(r.host.ram.size * 0.9, 9);
+      // drives are sold in decimal GB
+      expect(r.host.ssd.total).toBeCloseTo((r.host.ssd.size * 1e9) / 2 ** 30, 6);
+    }
+    expect(runInference(defaultState()).host.ram.size).toBe(64);
+  });
+
+  it("RAM follows the share moved off the GPU", () => {
+    const at = (pct: number, experts: boolean, target: "ram" | "nvme" = "ram") =>
+      runInference(colibri({ mig: "", autoN: false, n: 1 }, { pct, experts, target }));
+    for (const experts of [true, false]) {
+      const none = at(0, experts);
+      for (const pct of [25, 50, 100]) {
+        const r = at(pct, experts);
+        expect(r.W_off).toBeGreaterThan(0);
+        expect(r.host.ram.used - none.host.ram.used).toBeCloseTo(r.W_off, 9);
+        // the model's files are on the SSD whatever moves
+        expect(r.host.ssd.used).toBeCloseTo(none.host.ssd.used, 9);
+      }
+      // with the SSD as the target, the part read while answering grows instead
+      const ssd = at(50, experts, "nvme");
+      expect(part(ssd.host.ram, "weights") + part(ssd.host.ssd, "weights")).toBeCloseTo(ssd.W_off, 9);
+    }
+  });
+
+  it("colibri fills the RAM that is left, then reads the rest from the SSD", () => {
+    let last = 0;
+    for (const ramGB of [32, 64, 128]) {
+      const r = runInference(colibri({ ...desktop, ramGB }, { pct: 95, target: "nvme" }));
+      expect(r.host.ram.fits).toBe(true);
+      expect(r.host.ram.ratio).toBeCloseTo(1, 6);
+      expect(r.expertTier!.ramGiB).toBeCloseTo(ramGB * 0.9 - 11, 6);
+      expect(r.expertTier!.ramGiB + r.expertTier!.diskGiB).toBeCloseTo(r.W_off, 9);
+      expect(r.speed).toBeGreaterThan(last);
+      last = r.speed;
+    }
+    // a cache size the user typed is taken as is
+    const typed = runInference(colibri({ ...desktop, ramGB: 128 }, { pct: 95, target: "nvme", cacheGB: 24 }));
+    expect(typed.expertTier!.ramGiB).toBe(24);
+  });
+
+  it("says when the RAM is too small, and offers the SSD for the rest", () => {
+    const s = colibri({ ...desktop, ramGB: 64 }, { pct: 100, target: "ram" });
+    const r = runInference(s);
+    expect(r.fits).toBe(true); // GPU memory alone
+    expect(r.host.ram.fits).toBe(false);
+    expect(runInference({ ...s, ramGB: r.host.ram.need }).host.ram.fits).toBe(true);
+    expect(planSummary(s).fits).toBe(false);
+    const spill = colibriSpill(s, r)!;
+    expect(spill.fits && spill.host.fits).toBe(true);
+    expect(spill.expertTier!.diskGiB).toBeGreaterThan(0);
+    expect(colibriSpill({ ...s, ramGB: null }, runInference({ ...s, ramGB: null }))).toBeNull();
+  });
+
+  it("a KV cache in RAM limits the users once the RAM has a size", () => {
+    const s = { ...defaultState(), mig: "", autoN: false, n: 1, ramGB: 64, offload: { ...defaultState().offload, on: true, kv: true } };
+    const max = runInference(s).host.maxSeqs!;
+    expect(max).toBeGreaterThan(16);
+    expect(capacityLimits(s, 1, READ_TPS).maxFit).toBe(max);
+    expect(runInference({ ...s, users: max }).host.fits).toBe(true);
+    expect(runInference({ ...s, users: max + 1 }).host.fits).toBe(false);
+    expect(capacityLimits({ ...s, ramGB: null }, 1, READ_TPS).maxFit).toBeGreaterThan(max);
+  });
+
+  it("counts every copy on a server, and one shared memory once", () => {
+    const one = runInference({ ...defaultState(), autoN: false, n: 1 }),
+      two = runInference({ ...defaultState(), autoN: false, n: 2 });
+    expect(part(two.host.ram, "tables")).toBeCloseTo(2 * part(one.host.ram, "tables"), 9);
+    // on a Mac, moving weights to RAM frees nothing
+    const mac = (pct: number) =>
+      runInference(colibri({ modelId: "gpt-oss-120b", gpuId: "m3-ultra", mig: "", wq: "mxfp4", kvq: "fp16", users: 1, stack: [] }, { pct, experts: false }));
+    expect(mac(50).host.unified).toBe(true);
+    expect(mac(50).used).toBeLessThan(mac(0).used - 10);
+    expect(mac(50).host.ram.used).toBeCloseTo(mac(0).host.ram.used, 6);
+  });
+
+  it("reads plans saved before the server had sizes", () => {
+    const old = sanitizeState({ offload: { on: true, experts: true, target: "nvme", cacheGB: 32 } });
+    expect([old.ramGB, old.ssdGB, old.hostUsable, old.offload.cacheGB]).toEqual([null, null, 0.9, null]);
+    expect(sanitizeState({ offload: { cacheGB: 24 } }).offload.cacheGB).toBe(24);
+    expect(sanitizeState({ ramGB: null, offload: { cacheGB: 32 } }).offload.cacheGB).toBe(32);
+    const odd = sanitizeState({ ramGB: -5, ssdGB: 1e12, hostUsable: 0, offload: { cacheGB: 1e9 } });
+    expect([odd.ramGB, odd.ssdGB, odd.hostUsable, odd.offload.cacheGB]).toEqual([1, 1e6, 0.05, 4096]);
+    expect(sanitizeState({ ramGB: "lots" }).ramGB).toBeNull();
   });
 });

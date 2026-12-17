@@ -2,12 +2,14 @@
    Memory in GiB (shown as "GB", as nvidia-smi and most calculators do). Bandwidth GB/s and TFLOPS are decimal.
    Keep the arithmetic in sync with tests/fixtures/original-engine.cjs (see tests/engine.parity.test.ts). */
 
+import { GiB, num, roundUp, STD_RAM } from "./base";
+import { expertCacheGiB, replicasPerServer } from "./host";
 import type { Companion, Gpu, Model, StackItem } from "./types";
 
 export type { Catalog, Companion, CompanionTask, Gpu, Model, StackItem } from "./types";
+export { GiB, num, roundUp, STD_RAM } from "./base";
+export { finetuneRam, hostPlan, RAM_SIZES, SSD_SIZES, SSD_SPEEDS, type HostPart, type HostPartKind, type HostPlan, type HostTier } from "./host";
 export { MIG_PROFILES, migProfiles, sliceGpu, sliceShare, smallestSlice, type MigProfile } from "./mig";
-
-export const GiB = 1073741824;
 
 // ---------- precision tables
 export type ComputeClass = "fp16" | "fp8" | "int8" | "fp4";
@@ -153,7 +155,6 @@ export const HOSTS: Record<string, { l: string; bw: number }> = {
 };
 
 export const PCIE: Record<number, number> = { 3: 12, 4: 25, 5: 50, 6: 100 };
-export const STD_RAM = [16, 32, 64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096];
 export const STD_CPU = [8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512];
 
 /** Bytes per trainable parameter for optimizer states (incl. FP32 master copy where the scheme keeps one). */
@@ -184,8 +185,9 @@ export interface OffloadSettings {
   exec?: "cpu" | "pcie" | string;
   /** MoE expert tiers (colibri): only routed experts leave the GPU, and a token reads only the experts it picks. */
   experts?: boolean;
-  /** With experts on NVMe: GB of RAM that caches experts between the GPU and the drive. */
-  cacheGB?: number;
+  /** With experts on NVMe: GB of RAM that caches experts between the GPU and the drive. null / unset: the RAM the plan
+   *  leaves free when its size is set (ramGB), else 32 GB. */
+  cacheGB?: number | null;
 }
 export interface EngineSettings {
   wq?: string;
@@ -209,6 +211,14 @@ export interface EngineSettings {
   toolMs?: number;
   offload?: OffloadSettings;
   host?: string;
+  /** RAM of each server in GB, and its SSD in decimal GB (null: sized to the plan); the share of both to fill */
+  ramGB?: number | null;
+  ssdGB?: number | null;
+  hostUsable?: number;
+  /** GiB of RAM the RAG & agent models on the CPU take */
+  cpuRam?: number;
+  /** GB of SSD for the system, containers and the app */
+  appSsd?: number;
   usable?: number;
   eta?: number | null;
   mfu?: number | null;
@@ -262,17 +272,9 @@ export interface EngineSettings {
 }
 
 // ---------- helpers
-export function num(x: unknown, d: number): number {
-  return typeof x === "number" && isFinite(x) ? x : d;
-}
 /** `x | 0` semantics of the original (ToInt32 coercion). */
 function int(x: unknown): number {
   return Number(x) | 0;
-}
-export function roundUp(x: number, list: number[]): number {
-  for (let i = 0; i < list.length; i++) if (list[i] >= x - 1e-9) return list[i];
-  const l = list[list.length - 1];
-  return Math.ceil(x / l) * l;
 }
 
 export type NormModel = Omit<
@@ -646,6 +648,10 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     L = m.layers;
   const fW = off ? (offS.by === "pct" ? Math.min(1, num(offS.pct, 0) / 100) : Math.min(1, num(offS.layers, 0) / L)) : 0;
   const kvOff = !!(off && offS.kv);
+  const KV_off = kvOff ? Br * kvUserRam * (1 - prefixShare) + kvUserRam * prefixShare : 0;
+  // lookup tables kept in host RAM by the runtime (n-gram / Engram memory): in the weights' format, at least 8-bit
+  // (4-bit builds keep them in FP8)
+  const hostGiB = (m.hostParams * 1e9 * Math.min(16, Math.max(8, q.b))) / 8 / GiB;
   // Expert tiers: fW is the share of the routed experts that leaves the GPU (the dense part stays). In RAM, or on NVMe
   // behind a RAM cache of cacheGB. hGpu / hRam / hDisk: the share of expert picks each tier answers.
   // the routed experts' own bytes: they take the format, whatever precision the rest keeps
@@ -653,7 +659,8 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const tiers = expertTiers
     ? (() => {
         const offE = Eall * fW,
-          ramGiB = offS.target === "nvme" ? Math.min(offE, Math.max(0, num(offS.cacheGB, 32))) : offE,
+          replicas = replicasPerServer(T.dp, Math.max(1, Math.ceil(T.G / T.perNode))),
+          ramGiB = offS.target === "nvme" ? Math.min(offE, expertCacheGiB(s, !!g.unified, replicas, KV_off, hostGiB)) : offE,
           diskGiB = offE - ramGiB;
         const fG = 1 - fW,
           fR = Eall > 0 ? ramGiB / Eall : 0,
@@ -668,7 +675,6 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
     W_gpu = W - W_off;
   const kvMemPerSeq = kvUserGpu * (1 - prefixShare); // private part
   const KV_gpu = kvOff ? 0 : Br * kvMemPerSeq + kvUserGpu * prefixShare;
-  const KV_off = kvOff ? Br * kvUserRam * (1 - prefixShare) + kvUserRam * prefixShare : 0;
   const offBytes = W_off + KV_off;
   // runtime memory for one replica (tp x pp GPUs)
   const nRep = T.rep;
@@ -885,9 +891,6 @@ export function inference(s: EngineSettings, gpu: Gpu, model: Model, nOverride?:
   const coresRaw = num(s.coresPerGpu, 6) * T.G + num(s.appCores, 8) + (cpuExec ? num(s.offCores, 18) : 0);
   // experts kept on NVMe never need RAM: only the cache in front of them does
   const onDisk = tiers ? tiers.diskGiB : 0;
-  // lookup tables kept in host RAM by the runtime (n-gram / Engram memory): in the weights' format, at least 8-bit
-  // (4-bit builds keep them in FP8)
-  const hostGiB = (m.hostParams * 1e9 * Math.min(16, Math.max(8, q.b))) / 8 / GiB;
   const ramNeed = num(s.appRam, 11) + Math.max(W - onDisk + other, offBytes - onDisk) + hostGiB;
   const warn: string[] = [];
   if (!T.valid) warn.push("TP × PP (" + T.rep + ") is larger than the number of GPUs (" + T.G + ").");

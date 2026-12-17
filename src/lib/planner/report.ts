@@ -1,7 +1,7 @@
-import { GiB, lookupParams, OPTIM, roundUp, STD_RAM } from "@/lib/engine";
+import { GiB, lookupParams, OPTIM } from "@/lib/engine";
 import type { FtRun, InfRun } from "./compute";
 import type { PlannerState } from "./defaults";
-import { fmtP, gb, money, ms, nf, pc, spd, tm } from "./format";
+import { fmtP, gb, money, ms, nf, pc, size, spd, tm } from "./format";
 
 const METHOD_LABEL = { full: "full fine-tuning", lora: "LoRA", qlora: "QLoRA" } as const;
 
@@ -30,7 +30,9 @@ export function summaryText(state: PlannerState, inf: InfRun | null, ft: FtRun |
           ST.rows.map((x) => x.c.name + " (" + (x.place === "api" ? "cloud API" : x.place === "cpu" ? "CPU" : gb(x.gpuMem)) + ")").join(", ") +
           (ST.retrieval ? " · retrieval ≈ " + ms(ST.retrieval) + " per question" : "")
         : null,
-      "Server: " + r.cores + " CPU cores · " + roundUp(r.ramNeed + (ST ? ST.ram : 0), STD_RAM) + " GB RAM",
+      "Server: " + r.cores + " CPU cores · " +
+        (r.host.unified ? "RAM shared with the GPU" : size(r.host.ram.size) + " RAM (" + gb(r.host.ram.used) + " used of " + gb(r.host.ram.usable) + " usable)") +
+        " · " + size(r.host.ssd.size, 1000) + " SSD (" + gb(r.host.ssd.used) + " used of " + gb(r.host.ssd.usable) + " usable)",
     ]
       .filter(Boolean)
       .join("\n");
@@ -189,8 +191,20 @@ export function formulas(state: PlannerState, inf: InfRun | null, ft: FtRun | nu
       });
     it.push({
       title: "Server",
-      formula: "CPU = cores per GPU × GPUs + app (+ cores for RAM work); RAM = app + max(weights + other models, data in RAM)",
-      lines: [[t(r.coresRaw + " → "), b(r.cores + " cores"), t(" · " + gb(r.ramNeed) + " → "), b(r.ram + " GB")]],
+      formula:
+        "CPU = cores per GPU × GPUs + app (+ cores for RAM work); usable RAM and SSD = size × the share you plan to fill; " +
+        "an automatic RAM size also leaves room to load the whole model",
+      lines: [
+        [t(r.coresRaw + " → "), b(r.cores + " cores")],
+        ...[
+          { l: r.host.unified ? "Shared memory: " : "RAM: ", x: r.host.ram, k: 1024 },
+          { l: "SSD: ", x: r.host.ssd, k: 1000 },
+        ].map(({ l, x, k }) => [
+          t(l + x.parts.map((p) => gb(p.value) + " " + p.name).join(" + ") + " = "),
+          b(gb(x.used)),
+          t(" of " + gb(x.usable) + " usable (" + size(x.size, k) + ")"),
+        ]),
+      ],
     });
   } else if (ft) {
     const f = ft;

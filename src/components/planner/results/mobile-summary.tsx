@@ -4,6 +4,7 @@ import * as React from "react";
 import { ChevronDown } from "lucide-react";
 import { StatusPill } from "@/components/ui/status";
 import { usePlanner } from "@/components/planner/context";
+import { hostProblem } from "@/lib/planner/compute";
 import { duration, gpuLabel, nf, spd } from "@/lib/planner/format";
 
 /** On narrow screens the results sit below the inputs: this bar keeps the headline in view. */
@@ -35,7 +36,7 @@ export function MobileSummary() {
         onClick={() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
         className="flex w-full items-center gap-3 rounded-2xl border border-line-2 bg-panel/95 px-3.5 py-2.5 text-left shadow-pop backdrop-blur"
       >
-        <StatusPill ratio={ratio} size="sm" />
+        <StatusPill ratio={ratio} problem={hostProblem(results)} size="sm" />
         <span className="min-w-0 flex-1 truncate text-[13px]">
           <b className="font-semibold">{nf(ratio * 100, 0)}%</b> <span className="text-muted">of usable VRAM · {gpus} · {metric}</span>
         </span>

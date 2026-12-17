@@ -19,8 +19,8 @@ export interface OffloadState {
   exec: "cpu" | "pcie";
   /** colibri-style expert tiers for MoE models: only routed experts leave the GPU, the hottest stay on it. */
   experts: boolean;
-  /** With experts on NVMe: GB of RAM caching experts in front of the drive. */
-  cacheGB: number;
+  /** With experts on the SSD: GB of RAM caching experts in front of it. null = the RAM the plan leaves free. */
+  cacheGB: number | null;
 }
 
 /** Version of the saved state format. 1 (no field): saved before compute precision had "auto", when "fp16" was the default. */
@@ -58,7 +58,13 @@ export interface PlannerState {
   stepOut: number;
   toolMs: number;
   offload: OffloadState;
+  /** server RAM type (its bandwidth) */
   host: string;
+  /** RAM of each server in GB and its SSD in decimal GB; null = the smallest standard size that holds the plan */
+  ramGB: number | null;
+  ssdGB: number | null;
+  /** share of the RAM and the SSD to fill */
+  hostUsable: number;
   usable: number;
   eta: number | null;
   mfu: number | null;
@@ -83,6 +89,7 @@ export interface PlannerState {
   appCores: number;
   offCores: number;
   appRam: number;
+  appSsd: number;
   method: "full" | "lora" | "qlora";
   ftPrec: "mixed" | "pure" | "fp32";
   optim: string;
@@ -200,8 +207,11 @@ export const DEFAULT_STATE: PlannerState = {
   agentSteps: 1,
   stepOut: 256,
   toolMs: 500,
-  offload: { on: false, by: "layers", layers: 0, pct: 0, kv: true, target: "ram", exec: "cpu", experts: false, cacheGB: 32 },
+  offload: { on: false, by: "layers", layers: 0, pct: 0, kv: true, target: "ram", exec: "cpu", experts: false, cacheGB: null },
   host: "dual24",
+  ramGB: null,
+  ssdGB: null,
+  hostUsable: 0.9,
   usable: 0.85,
   eta: null,
   mfu: null,
@@ -226,6 +236,7 @@ export const DEFAULT_STATE: PlannerState = {
   appCores: 8,
   offCores: 18,
   appRam: 11,
+  appSsd: 50,
   method: "lora",
   ftPrec: "mixed",
   optim: "adamw",
@@ -259,7 +270,7 @@ export function defaultState(): PlannerState {
 /** Keys restored by "Reset advanced settings". */
 export const ADVANCED_KEYS = [
   "usable", "eta", "mfu", "burst", "chunk", "graphs", "comm", "kvMode", "swa", "keep16", "prec",
-  "ramEff", "cpuTflops", "nvme", "flash", "ckpt", "fused", "packing", "dynPad", "pure16", "ftMfu",
+  "hostUsable", "ramEff", "cpuTflops", "nvme", "flash", "ckpt", "fused", "packing", "dynPad", "pure16", "ftMfu",
 ] as const satisfies readonly (keyof PlannerState)[];
 
 export type NumericFieldKind = "pct" | "num";
@@ -276,9 +287,10 @@ export const ADV_INF: AdvancedField[] = [
   { key: "mfu", label: "Compute efficiency, prompts (%)", kind: "pct", hint: "MFU while reading prompts." },
   { key: "burst", label: "Users sending a prompt at once (%)", kind: "pct", hint: "Sets the first-word time under load." },
   { key: "chunk", label: "Prefill chunk (tokens)", kind: "num", hint: "Max tokens batched per step." },
+  { key: "hostUsable", label: "Usable RAM and SSD (%)", kind: "pct", hint: "Share of each you plan to fill." },
   { key: "ramEff", label: "RAM bandwidth efficiency (%)", kind: "pct", hint: "For offloaded work." },
   { key: "cpuTflops", label: "CPU compute for RAM work (TFLOPS)", kind: "num" },
-  { key: "nvme", label: "NVMe read speed (GB/s)", kind: "num" },
+  { key: "nvme", label: "SSD read speed (GB/s)", kind: "num", hint: "Also set under Hardware." },
 ];
 export const ADV_FT: AdvancedField[] = [
   { key: "ftMfu", label: "Training compute efficiency (%)", kind: "pct", hint: "MFU; empty = method default." },
@@ -293,12 +305,13 @@ export const ADV_COST: AdvancedField[] = [
   { key: "appCores", label: "CPU cores for the app", kind: "num" },
   { key: "offCores", label: "Extra cores for work in RAM", kind: "num" },
   { key: "appRam", label: "RAM for the app (GB)", kind: "num" },
+  { key: "appSsd", label: "SSD for system and app (GB)", kind: "num" },
 ];
 
 /** Fields that may be left empty (null = use the runtime / GPU / method default). */
 export const NULLABLE_KEYS = new Set<keyof PlannerState>(["eta", "mfu", "price", "ftMfu"]);
 /** Must be > 0 when set. */
-export const POSITIVE_KEYS = new Set<keyof PlannerState>(["usable", "eta", "mfu", "ramEff", "ftMfu"]);
+export const POSITIVE_KEYS = new Set<keyof PlannerState>(["usable", "hostUsable", "eta", "mfu", "ramEff", "ftMfu"]);
 /** Must be ≥ 1. */
 export const MIN_ONE_KEYS = new Set<keyof PlannerState>(["nodes", "perNode", "tp", "pp", "ftBatch", "gradAccum", "loraR", "batch", "out", "ftSeq"]);
 

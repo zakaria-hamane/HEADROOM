@@ -62,7 +62,7 @@
 - **Is it fast enough?** Tokens per second per user against reading speed, real-time factors for speech, and the time from question to first word, with embedding, vector search, reranking and guardrail checks included.
 - **What does it cost?** How many GPUs, $ per hour and per million tokens, energy, and API costs for hosted parsers and rerankers.
 
-It works for **inference and fine-tuning**, single servers and **TP × PP × DP clusters**, and offloading to RAM or NVMe. Make an account to save plans, share them with a link and compare them side by side.
+It works for **inference and fine-tuning**, single servers and **TP × PP × DP clusters**, and offloading to RAM or SSD. Make an account to save plans, share them with a link and compare them side by side.
 
 > [!TIP]
 > No account is needed to plan. Drafts stay in your browser, and signing up saves them to your account.
@@ -151,7 +151,8 @@ Then it adds everything up: total GPU memory (and RAM for models you move to the
         <li><b>The whole stack</b>: the LLM plus 175 models in 9 types (embedders, rerankers, parsers and OCR, speech-to-text, text-to-speech, guardrails, vision, PII, routers), each on the GPU, on CPU + RAM, or as an API</li>
         <li><b>Presets</b> to start from: Starter RAG, Full RAG + voice, Document-heavy, Voice agent, Arabic voice, With guardrails, Cloud parsing + rerank</li>
         <li><b>Auto GPU count</b> on a single server, or clusters with tensor, pipeline and data parallelism</li>
-        <li><b>Offloading</b> of layers or KV cache to RAM or NVMe, run on the CPU or copied over PCIe</li>
+        <li><b>Offloading</b> of layers, experts (colibri) or KV cache to RAM or SSD, run on the CPU or copied over PCIe</li>
+        <li><b>Server RAM and SSD</b>: pick the sizes and speeds, or let Auto size them, and see what the plan keeps in each</li>
         <li><b>Fine-tuning</b>: full, LoRA and QLoRA, optimizers, ZeRO-1/2/3, checkpointing, training time and cost</li>
       </ul>
     </td>

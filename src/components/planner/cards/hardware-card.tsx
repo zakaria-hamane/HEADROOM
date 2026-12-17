@@ -9,9 +9,9 @@ import { usePlanner } from "@/components/planner/context";
 import { Disclosure, NumberField, NumberInput, SpecGrid } from "@/components/planner/inputs";
 import { Picker } from "@/components/planner/picker";
 import { GPUS, SEGMENT_LABEL } from "@/lib/catalog";
-import { migProfiles, NETS, single, type Gpu } from "@/lib/engine";
+import { HOSTS, migProfiles, NETS, RAM_SIZES, single, SSD_SIZES, SSD_SPEEDS, type Gpu, type HostTier } from "@/lib/engine";
 import { CUSTOM_GPU_FIELDS, GPU_COUNTS } from "@/lib/planner/defaults";
-import { migGpuText, nf } from "@/lib/planner/format";
+import { gb, migGpuText, nf, size } from "@/lib/planner/format";
 import { gpuSpecs, gpuSub } from "@/lib/planner/specs";
 import { currentGpu } from "@/lib/planner/state";
 
@@ -239,6 +239,101 @@ export function HardwareCard() {
           </p>
         </>
       )}
+
+      <ServerMemory />
     </Card>
+  );
+}
+
+/** RAM and SSD of the server: size (Auto = the smallest that holds the plan) and speed. */
+function ServerMemory() {
+  const { state, gpu, results, set, fid } = usePlanner();
+  const inf = results.inf;
+  const ram = inf ? inf.host.ram : results.ft!.ram,
+    ssd = inf ? inf.host.ssd : null;
+  const servers = state.hw === "cluster" && state.nodes > 1;
+  const per = servers ? " per server" : "";
+  const speed = SSD_SPEEDS.find((x) => x.bw === state.nvme);
+
+  const note = (t: HostTier, k: number) => {
+    if (!t.fits)
+      return <Hint className="text-red">{`Too small: the plan needs ${gb(t.used)} and only ${gb(t.usable)} is usable. Pick ${size(t.need, k)} or more.`}</Hint>;
+    const use = `the plan uses ${nf(t.used, 1)} of ${gb(t.usable)} usable`;
+    return <Hint>{t.auto ? `Auto picked ${size(t.size, k)}${t.size > t.need ? " to have room to load the model" : ""}: ${use}.` : `${use[0].toUpperCase()}${use.slice(1)}.`}</Hint>;
+  };
+  const sizes = (list: number[], value: number | null, k: number) =>
+    (value != null && !list.includes(value) ? [...list, value].sort((a, b) => a - b) : list).map((x) => (
+      <option key={x} value={x}>
+        {size(x, k)}
+      </option>
+    ));
+
+  return (
+    <div className="mt-4 grid gap-3 border-t border-line pt-3">
+      {gpu.unified ? (
+        <div className="grid gap-1.5">
+          <span className="text-xs font-semibold text-muted">RAM</span>
+          <Hint className={ram.fits ? "" : "text-red"}>
+            {`This device has one ${nf(gpu.memGB || 0, 0)} GB memory for the CPU and the GPU. Moving data to RAM frees nothing here; only the SSD does.`}
+          </Hint>
+        </div>
+      ) : (
+        <div className="grid gap-1.5">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid min-w-0 gap-1.5">
+              <label htmlFor={fid("ramGB")} className="text-xs font-semibold text-muted">
+                {`RAM${per}`}
+              </label>
+              <Select id={fid("ramGB")} value={state.ramGB ?? ""} onChange={(e) => set("ramGB", e.target.value ? +e.target.value : null)}>
+                <option value="">{ram.auto ? `Auto · ${size(ram.size)}` : "Auto"}</option>
+                {sizes(RAM_SIZES, state.ramGB, 1024)}
+              </Select>
+            </div>
+            <div className="grid min-w-0 gap-1.5">
+              <label htmlFor={fid("host")} className="text-xs font-semibold text-muted">
+                RAM speed
+              </label>
+              <Select id={fid("host")} value={state.host} onChange={(e) => set("host", e.target.value)}>
+                {Object.entries(HOSTS).map(([k, h]) => (
+                  <option key={k} value={k}>
+                    {h.l} · ≈ {nf(h.bw, 0)} GB/s
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+          {note(ram, 1024)}
+        </div>
+      )}
+      {ssd ? (
+        <div className="grid gap-1.5">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid min-w-0 gap-1.5">
+              <label htmlFor={fid("ssdGB")} className="text-xs font-semibold text-muted">
+                {`SSD${per}`}
+              </label>
+              <Select id={fid("ssdGB")} value={state.ssdGB ?? ""} onChange={(e) => set("ssdGB", e.target.value ? +e.target.value : null)}>
+                <option value="">{ssd.auto ? `Auto · ${size(ssd.size, 1000)}` : "Auto"}</option>
+                {sizes(SSD_SIZES, state.ssdGB, 1000)}
+              </Select>
+            </div>
+            <div className="grid min-w-0 gap-1.5">
+              <label htmlFor={fid("ssdSpeed")} className="text-xs font-semibold text-muted">
+                SSD speed
+              </label>
+              <Select id={fid("ssdSpeed")} value={state.nvme} onChange={(e) => set("nvme", +e.target.value)}>
+                {speed ? null : <option value={state.nvme}>{`Custom · ${nf(state.nvme, 1)} GB/s`}</option>}
+                {SSD_SPEEDS.map((x) => (
+                  <option key={x.bw} value={x.bw}>
+                    {`${x.l} · ${x.bw} GB/s`}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+          {note(ssd, 1000)}
+        </div>
+      ) : null}
+    </div>
   );
 }

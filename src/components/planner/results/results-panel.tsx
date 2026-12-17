@@ -8,10 +8,10 @@ import { StatusPill } from "@/components/ui/status";
 import { usePlanner } from "@/components/planner/context";
 import { TaskTag } from "@/components/planner/cards/stack-card";
 import { Tweened } from "@/components/planner/results/tweened";
-import { OPTIM, roundUp, STD_RAM } from "@/lib/engine";
-import type { FtRun, InfRun } from "@/lib/planner/compute";
+import { OPTIM, type HostPartKind, type HostTier } from "@/lib/engine";
+import { hostProblem, type FtRun, type InfRun } from "@/lib/planner/compute";
 import { READ_TPS, type PlannerState } from "@/lib/planner/defaults";
-import { duration, gb, gpuLabel, migGpuText, money, ms, nf, pc, spd, tm } from "@/lib/planner/format";
+import { duration, gb, gpuLabel, migGpuText, money, ms, nf, pc, size, spd, tm } from "@/lib/planner/format";
 import { methodLabel } from "@/lib/planner/report";
 import { cn } from "@/lib/utils";
 
@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils";
 
 function Headline({
   ratio,
+  problem,
   used,
   ofLabel = "of usable VRAM",
   ofText,
@@ -27,6 +28,8 @@ function Headline({
   note,
 }: {
   ratio: number;
+  /** the server's RAM or SSD doesn't hold the plan */
+  problem: string | null;
   used: number;
   /** what the percentage is a share of */
   ofLabel?: string;
@@ -38,7 +41,7 @@ function Headline({
   return (
     <div>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <StatusPill ratio={ratio} />
+        <StatusPill ratio={ratio} problem={problem} />
         <span className="text-xs text-muted">{ofLabel}</span>
       </div>
       <div className="mt-2 flex items-end justify-between gap-3">
@@ -105,7 +108,7 @@ export interface BreakdownPart {
 }
 
 /** Thin segmented bar + a swatch list carrying every name and amount. */
-function Breakdown({ title, parts, usable, total }: { title: string; parts: BreakdownPart[]; usable: number; total: number }) {
+function Breakdown({ title, parts, usable, total, showShare }: { title: string; parts: BreakdownPart[]; usable: number; total: number; showShare?: boolean }) {
   const shown = parts.filter((p) => p.value > 0.005);
   const used = shown.reduce((a, p) => a + p.value, 0);
   const free = Math.max(0, usable - used),
@@ -116,7 +119,17 @@ function Breakdown({ title, parts, usable, total }: { title: string; parts: Brea
   const label = shown.map((p) => `${p.name} ${gb(p.value)}`).join(", ");
   return (
     <div>
-      <SectionLabel>{title}</SectionLabel>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+        <SectionLabel>{title}</SectionLabel>
+        {showShare ? (
+          <span className="mb-2 flex items-center gap-1.5 text-xs text-muted tabular-nums">
+            <i className="size-2 rounded-full" style={{ background: memoryStatus(used / usable).color }} aria-hidden />
+            <span>
+              <b className={cn("text-[13px] font-semibold", over > 0 ? "text-red" : "text-fg")}>{pc(used / usable)}</b> · {nf(used, 1)} of {gb(usable)} usable
+            </span>
+          </span>
+        ) : null}
+      </div>
       <div className="relative">
         <div role="img" aria-label={`${title}: ${label}; ${over > 0 ? `${gb(over)} over the usable limit` : `${gb(free)} free`}`} className="flex h-2 gap-[2px] overflow-hidden rounded-full">
           {shown.map((p) => (
@@ -141,7 +154,7 @@ function Breakdown({ title, parts, usable, total }: { title: string; parts: Brea
               <i className="size-2.5 flex-none rounded-[3px]" style={{ background: p.color }} />
               <span className="truncate">{p.name}</span>
             </span>
-            <b className="font-semibold tabular-nums">{gb(p.value)}</b>
+            <b className="flex-none font-semibold tabular-nums">{gb(p.value)}</b>
           </li>
         ))}
         <li className="flex min-w-0 items-center justify-between gap-2">
@@ -163,9 +176,25 @@ function Breakdown({ title, parts, usable, total }: { title: string; parts: Brea
   );
 }
 
-function MiniGrid({ items, cols = 4 }: { items: [string, string][]; cols?: 3 | 4 }) {
+/** Same entity, same colour as in the GPU memory bar; the app and system are neutral. */
+const HOST_COLORS: Record<HostPartKind, string> = {
+  weights: "var(--series-1)",
+  files: "color-mix(in srgb, var(--series-1) 40%, var(--track))",
+  kv: "var(--series-2)",
+  gpu: "var(--series-3)",
+  app: "var(--faint)",
+  rag: "var(--series-5)",
+  tables: "var(--series-7)",
+};
+
+/** What the plan keeps in the server's RAM, or on its SSD, against the part of it you plan to fill. */
+function HostBreakdown({ title, tier }: { title: string; tier: HostTier }) {
+  return <Breakdown title={title} parts={tier.parts.map((p) => ({ name: p.name, value: p.value, color: HOST_COLORS[p.kind] }))} usable={tier.usable} total={tier.total} showShare />;
+}
+
+function MiniGrid({ items, cols = 4 }: { items: [string, string][]; cols?: 2 | 3 | 4 }) {
   return (
-    <div className={cn("grid grid-cols-2 gap-2", cols === 4 ? "sm:grid-cols-4" : "sm:grid-cols-3")}>
+    <div className={cn("grid grid-cols-2 gap-2", cols === 4 ? "sm:grid-cols-4" : cols === 3 ? "sm:grid-cols-3" : "")}>
       {items.map(([k, v]) => (
         <div key={k} className="min-w-0 rounded-xl border border-line bg-panel-2 px-3 py-2">
           <span className="block text-[11px] font-semibold text-muted">{k}</span>
@@ -178,16 +207,16 @@ function MiniGrid({ items, cols = 4 }: { items: [string, string][]; cols?: 3 | 4
   );
 }
 
-function Warnings({ bad, items }: { bad?: string | null; items: string[] }) {
-  if (!bad && !items.length) return null;
+function Warnings({ bad, items }: { bad: string[]; items: string[] }) {
+  if (!bad.length && !items.length) return null;
   return (
     <ul className="mt-4 grid gap-1.5" aria-label="Warnings">
-      {bad ? (
-        <li className="flex gap-2 rounded-[10px] border border-red/45 bg-red/10 px-2.5 py-2 text-xs font-semibold">
+      {bad.map((w) => (
+        <li key={w} className="flex gap-2 rounded-[10px] border border-red/45 bg-red/10 px-2.5 py-2 text-xs font-semibold">
           <OctagonX className="mt-px size-4 flex-none text-status-critical" aria-hidden />
-          <span>{bad}</span>
+          <span>{w}</span>
         </li>
-      ) : null}
+      ))}
       {items.map((w) => (
         <li key={w} className="flex gap-2 rounded-[10px] border border-amber/35 bg-amber/10 px-2.5 py-2 text-xs">
           <TriangleAlert className="mt-px size-4 flex-none text-amber" aria-hidden />
@@ -248,8 +277,8 @@ function boundText(r: InfRun): React.ReactNode {
     ),
     nvme: (
       <>
-        Limit: <b className="text-fg">NVMe reads</b>
-        {t ? `: ${gb(t.bytesDisk)} of experts read from the drive per step (they answer ${pc(t.hDisk)} of the expert picks).` : "."}
+        Limit: <b className="text-fg">SSD reads</b>
+        {t ? `: ${gb(t.bytesDisk)} of experts read from the SSD per step (they answer ${pc(t.hDisk)} of the expert picks).` : "."}
       </>
     ),
     comm: (
@@ -303,15 +332,35 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
   const agents = r.agentSteps > 1;
   const g = r.gpu,
     T = r.T,
-    ST = r.st;
+    ST = r.st,
+    host = r.host,
+    ok = r.fits && host.fits;
+  const servers = Math.ceil(T.G / T.perNode) > 1,
+    perServer = servers ? " (one server)" : "";
+  // RAM and SSD matter once something leaves the GPU, or once their size is set
+  const showRam = state.offload.on || state.ramGB != null || !host.ram.fits,
+    showSsd = state.offload.on || state.ssdGB != null || !host.ssd.fits;
+  const kvHome = state.offload.target === "nvme" && !r.expertTier ? "on the SSD" : "in RAM";
+  const bad: string[] = [];
+  if (!r.fits) bad.push(`Does not fit: ${gb(r.used)} needed, ${gb(r.usableRep)} usable. Add GPUs, lower the precision, shorten the context, cut users or offload.`);
+  // moving less off the GPU only helps when what was moved is more than what is missing
+  const movedToRam = host.ram.parts.reduce((a, p) => a + (p.kind === "weights" || p.kind === "kv" ? p.value : 0), 0);
+  if (!host.ram.fits)
+    bad.push(
+      host.unified
+        ? `Does not fit in this device's memory: ${gb(host.ram.used)} needed with what is kept in RAM, ${gb(host.ram.usable)} usable. The CPU and the GPU share it, so only moving data to the SSD helps.`
+        : `Does not fit in RAM: ${gb(host.ram.used)} needed, ${gb(host.ram.usable)} usable of ${size(host.ram.size)}. Pick ${size(host.ram.need)} or more under Hardware${movedToRam >= host.ram.used - host.ram.usable ? ", or move less off the GPU" : ""}.`,
+    );
+  if (!host.ssd.fits)
+    bad.push(`Does not fit on the SSD: ${gb(host.ssd.used)} needed, ${gb(host.ssd.usable)} usable of ${size(host.ssd.size, 1000)}. Pick ${size(host.ssd.need, 1000)} or more under Hardware.`);
   const pills = [
-    { text: r.kvOff ? `LLM ${gb(r.shared)} on GPU · KV cache in RAM` : `LLM ${gb(r.shared)} shared + ${gb(r.kvUserGpu * (1 - r.pre / r.S))} per user` },
+    { text: r.kvOff ? `LLM ${gb(r.shared)} on GPU · KV cache ${kvHome}` : `LLM ${gb(r.shared)} shared + ${gb(r.kvUserGpu * (1 - r.pre / r.S))} per user` },
     ...(r.offBytes > 0
       ? [
           {
             text: r.expertTier
-              ? `Experts off the GPU: ${gb(r.expertTier.ramGiB)} in RAM${r.expertTier.diskGiB > 0.005 ? ` + ${gb(r.expertTier.diskGiB)} on NVMe` : ""}`
-              : `Offloaded to ${state.offload.target === "nvme" ? "NVMe" : "RAM"}: ${gb(r.offBytes)}`,
+              ? `Experts off the GPU: ${gb(r.expertTier.ramGiB)} in RAM${r.expertTier.diskGiB > 0.005 ? ` + ${gb(r.expertTier.diskGiB)} on the SSD` : ""}`
+              : `Offloaded to ${state.offload.target === "nvme" ? "the SSD" : "RAM"}: ${gb(r.offBytes)}`,
             warm: true,
           },
         ]
@@ -356,14 +405,15 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
     <>
       <Headline
         ratio={r.ratio}
+        problem={hostProblem({ inf: r, ft: null })}
         used={r.used}
         ofLabel={r.mig ? `of the ${r.mig.profile.name} slice's usable VRAM` : r.T.G === 1 && !g.unified ? "of the whole GPU's usable VRAM" : undefined}
         ofText={`of ${nf(r.usableRep, 1)} GB usable${T.dp > 1 ? " per replica" : ""}`}
         detail={`${nf(r.totalRep, 0)} GB on ${T.rep}× ${gpuLabel(g)}${T.dp > 1 ? ` per replica · ${T.dp} ${r.mig ? "copies" : "replicas"} (${T.G} ${r.mig ? "slices" : "GPUs"})` : ""} · ${nf(r.usablePerGpu, 1)} GB usable per ${r.mig ? "slice" : "GPU"} · runtime: ${r.E.l}`}
         pills={pills}
-        note={r.kvOff ? "User count limited by RAM, not GPU memory." : `Room for ≈ ${nf(r.maxSeqs, 0)} conversations of ${nf(r.S, 0)} tokens on ${T.dp > 1 ? `the ${T.G} ${r.mig ? "slices" : "GPUs"}` : r.mig ? "this slice" : "these GPUs"}.`}
+        note={r.kvOff ? `Room for ≈ ${nf(host.maxSeqs ?? Infinity, 0)} conversations of ${nf(r.S, 0)} tokens ${kvHome}, where the KV cache is.` : `Room for ≈ ${nf(r.maxSeqs, 0)} conversations of ${nf(r.S, 0)} tokens on ${T.dp > 1 ? `the ${T.G} ${r.mig ? "slices" : "GPUs"}` : r.mig ? "this slice" : "these GPUs"}.`}
       />
-      <div className={cn("mt-4 grid grid-cols-2 gap-2.5", !r.fits && "opacity-55")}>
+      <div className={cn("mt-4 grid grid-cols-2 gap-2.5", !ok && "opacity-55")}>
         <StatTile label="Speed per user" value={r.speed} format={(v) => `${spd(v)} tok/s`} sub={`${nf(1000 / r.speed, 0)} ms per token`} />
         <StatTile
           label={agents ? "Answer starts" : "First word"}
@@ -385,7 +435,7 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
         />
         <StatTile label="Compute used" value={r.computeTF} format={(v) => `${nf(v, 0)} TFLOPS`} sub={`${pc(r.share, r.share < 0.1 ? 1 : 0)} of ${nf(r.totalTF, 0)} TFLOPS`} />
       </div>
-      <div className={cn(!r.fits && "opacity-55")}>
+      <div className={cn(!ok && "opacity-55")}>
         <ReadingBar speed={r.speed} />
         <p className="mt-3 text-[12.5px] text-muted">{boundText(r)}</p>
         {agents ? (
@@ -398,6 +448,8 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
         ) : null}
       </div>
       <Breakdown title={`Where the GPU memory goes${T.dp > 1 ? " (one replica)" : ""}`} parts={parts} usable={r.usableRep} total={r.totalRep} />
+      {showRam ? <HostBreakdown title={host.unified ? "Where the shared memory goes" : `Where the RAM goes${perServer}`} tier={host.ram} /> : null}
+      {showSsd ? <HostBreakdown title={`Where the SSD goes${perServer}`} tier={host.ssd} /> : null}
 
       {ST.rows.length ? (
         <div>
@@ -451,17 +503,15 @@ function InferenceResults({ r, state }: { r: InfRun; state: PlannerState }) {
       />
       <SectionLabel>Server</SectionLabel>
       <MiniGrid
-        cols={3}
+        cols={2}
         items={[
           ["GPUs", r.mig ? `${migGpuText(r.mig)} · ${gpuLabel(r.mig.whole)} (MIG)` : `${T.G}× ${gpuLabel(g)}`],
           ["CPU", `${r.cores} cores`],
-          ["RAM", `${roundUp(r.ramNeed + ST.ram, STD_RAM)} GB`],
+          [servers ? "RAM per server" : "RAM", host.unified ? "Shared with the GPU" : size(host.ram.size)],
+          [servers ? "SSD per server" : "SSD", size(host.ssd.size, 1000)],
         ]}
       />
-      <Warnings
-        bad={!r.fits ? `Does not fit: ${gb(r.used)} needed, ${gb(r.usableRep)} usable. Add GPUs, lower the precision, shorten the context, cut users or offload.` : null}
-        items={warn}
-      />
+      <Warnings bad={bad} items={warn} />
     </>
   );
 }
@@ -476,6 +526,7 @@ function FinetuneResults({ f, state }: { f: FtRun; state: PlannerState }) {
     <>
       <Headline
         ratio={f.ratio}
+        problem={hostProblem({ inf: null, ft: f })}
         used={f.perGpu}
         ofText={`of ${nf(f.usablePerGpu, 1)} GB usable per GPU`}
         detail={`${f.G}× ${gpuLabel(g)} · ${methodLabel(state.method)} · ${(OPTIM[state.optim] || OPTIM.adamw).l}`}
@@ -523,6 +574,7 @@ function FinetuneResults({ f, state }: { f: FtRun; state: PlannerState }) {
         usable={f.usablePerGpu}
         total={cap}
       />
+      {!g.unified && (state.ftOffOn || state.ramGB != null) ? <HostBreakdown title={f.G > f.T.perNode ? "Where the RAM goes (one server)" : "Where the RAM goes"} tier={f.ram} /> : null}
       <SectionLabel>Cost and energy</SectionLabel>
       <MiniGrid
         items={[
@@ -538,10 +590,16 @@ function FinetuneResults({ f, state }: { f: FtRun; state: PlannerState }) {
         items={[
           ["GPUs", `${f.G}× ${gpuLabel(g)}`],
           ["CPU", `${Math.max(16, state.coresPerGpu * f.G + state.appCores)} cores`],
-          ["RAM", `${Math.max(64, Math.pow(2, Math.ceil(Math.log2(f.offRam + f.model.params * 2.2 + 32))))} GB`],
+          [f.G > f.T.perNode ? "RAM per server" : "RAM", g.unified ? "Shared with the GPU" : size(f.ram.size)],
         ]}
       />
-      <Warnings bad={!f.fits ? `Does not fit: ${gb(f.perGpu)} needed per GPU, ${gb(f.usablePerGpu)} usable.` : null} items={f.warn} />
+      <Warnings
+        bad={[
+          ...(f.fits ? [] : [`Does not fit: ${gb(f.perGpu)} needed per GPU, ${gb(f.usablePerGpu)} usable.`]),
+          ...(f.ram.fits ? [] : [`Does not fit in RAM: ${gb(f.ram.used)} needed, ${gb(f.ram.usable)} usable of ${size(f.ram.size)}. Pick ${size(f.ram.need)} or more under Hardware.`]),
+        ]}
+        items={f.warn}
+      />
     </>
   );
 }
@@ -562,9 +620,10 @@ function LiveSummary({ text }: { text: string }) {
 
 export function ResultsPanel() {
   const { state, results, resultsRef } = usePlanner();
+  const problem = hostProblem(results);
   const summary = results.inf
-    ? `${memoryStatus(results.inf.ratio).label}: ${nf(results.inf.ratio * 100, 0)}% of usable memory on ${results.inf.T.G} ${results.inf.mig ? "MIG slices" : "GPUs"}, ${spd(results.inf.speed)} tokens per second per user.`
-    : `${memoryStatus(results.ft.ratio).label}: ${nf(results.ft.ratio * 100, 0)}% of usable memory per GPU on ${results.ft.G} GPUs, about ${duration(results.ft.time)} of training.`;
+    ? `${problem ?? memoryStatus(results.inf.ratio).label}: ${nf(results.inf.ratio * 100, 0)}% of usable memory on ${results.inf.T.G} ${results.inf.mig ? "MIG slices" : "GPUs"}, ${spd(results.inf.speed)} tokens per second per user.`
+    : `${problem ?? memoryStatus(results.ft.ratio).label}: ${nf(results.ft.ratio * 100, 0)}% of usable memory per GPU on ${results.ft.G} GPUs, about ${duration(results.ft.time)} of training.`;
   return (
     <Card ref={resultsRef} className="scroll-mt-20 p-5" aria-label="Results">
       <LiveSummary text={summary} />
